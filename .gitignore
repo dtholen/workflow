@@ -1,4 +1,9 @@
+query.csv
+thumbnails/
 data/
 output/
 logs/
+workflow/
 data.csv
+*.png
+*.log
