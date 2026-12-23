@@ -5,6 +5,7 @@ for Antigravity Project #2.
 """
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import urllib.request
 import uuid
 from collections import Counter
 from datetime import date, datetime
@@ -666,6 +668,465 @@ def parse_debeka_leistungsmitteilung(pdf_path: Path | None, raw_text: str | None
         "reference_number": " / ".join(ref_parts) if ref_parts else None,
         "hinweise": hinweise_map,
         "selbstbehalt_fulfilled": selbstbehalt_flag,
+        "line_items": line_items,
+    }
+
+
+def _coerce_float(val) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return round(float(val), 2)
+    return _parse_de_num(str(val))
+
+
+def _coerce_iso_date(val) -> str | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        y, m, d = map(int, s.split("-"))
+        return _valid_iso_date(y, m, d)
+    return _de_date_to_iso(s)
+
+
+def _parse_lbv_calc_native(pdf_path: Path) -> list[dict]:
+    """Parse upright native-text LBV Berechnung table via PyMuPDF word coordinates."""
+    import pymupdf
+
+    items: list[dict] = []
+    with pymupdf.open(str(pdf_path)) as doc:
+        for page in doc:
+            words = page.get_text("words") or []
+            if not words:
+                continue
+            rows_by_y: dict[int, list[tuple[float, str]]] = {}
+            for w in words:
+                rows_by_y.setdefault(round(w[1] / 2.5), []).append((w[0], w[4]))
+            for yk in sorted(rows_by_y):
+                row_words = sorted(rows_by_y[yk], key=lambda x: x[0])
+                toks = [t for _, t in row_words]
+                if len(toks) < 7 or not re.fullmatch(r"\d{1,3}", toks[0]):
+                    continue
+                if toks[1] not in ("A", "D"):
+                    continue
+                d_rech = _de_date_to_iso(toks[2])
+                if not d_rech:
+                    continue
+                # Extract monetary values along the row
+                nums = [_parse_de_num(t) for t in toks if re.fullmatch(r"\d[\d.]*,\d{2}", t)]
+                nums = [n for n in nums if n is not None]
+                if len(nums) < 4:
+                    continue
+                rech = nums[0]
+                vers = nums[1] if len(nums) > 1 else 0.0
+                # Anteilige Beihilfe sits right after '100,00 %' (index -4 from Höchstbetrag/Zuschuss columns)
+                pct_idx = next((i for i, t in enumerate(toks) if t == "%"), None)
+                anteil = None
+                if pct_idx is not None and pct_idx + 1 < len(toks):
+                    anteil = _parse_de_num(toks[pct_idx + 1])
+                if anteil is None:
+                    anteil = nums[3] if len(nums) >= 4 else 0.0
+                person = "Andrea" if toks[1] == "A" else "Dieter"
+                lart = next((t for t in toks[3:6] if re.fullmatch(r"[A-Z]{2}", t)), "")
+                items.append(
+                    {
+                        "beleg_nr": int(toks[0]),
+                        "person": person,
+                        "rechnungsdatum": d_rech,
+                        "leistungsart": lart,
+                        "rechnungsbetrag": rech,
+                        "versicherungsleistung": vers,
+                        "anteil_beihilfe": anteil,
+                        "ignored_placeholder": bool(rech <= 0.05 and anteil == 0.0),
+                    }
+                )
+    return items
+
+
+def _parse_lbv_calc_tsv(pdf_path: Path) -> list[dict]:
+    """
+    Auto-orient scanned LBV Berechnung pages and extract lines via Tesseract TSV
+    fractional coordinates (< 2s, no LLM needed on clear paper scans).
+    """
+    if not shutil.which("tesseract"):
+        return []
+    import pymupdf
+    from PIL import Image
+
+    items: list[dict] = []
+    with tempfile.TemporaryDirectory(prefix="lbv_tsv_") as tmpdir:
+        tmp = Path(tmpdir)
+        with pymupdf.open(str(pdf_path)) as doc:
+            for idx, page in enumerate(doc, start=1):
+                img_p = tmp / f"p{idx}.png"
+                page.get_pixmap(dpi=180).save(str(img_p))
+                _auto_orient_image(img_p)
+                with Image.open(img_p) as im:
+                    w, h = im.size
+                tsv = subprocess.run(
+                    ["tesseract", str(img_p), "stdout", "-l", "deu+eng", "--psm", "6", "tsv"],
+                    capture_output=True, text=True, timeout=30,
+                ).stdout
+                words: list[tuple[float, float, str]] = []
+                for line in tsv.splitlines()[1:]:
+                    parts = line.split("\t")
+                    if len(parts) < 12 or not parts[11].strip():
+                        continue
+                    x0, y0 = int(parts[6]), int(parts[7])
+                    words.append((x0 / max(w, 1), y0 / max(h, 1), parts[11].strip()))
+
+                # Cluster visual rows (~1.8% page height handles slight scan skew)
+                rows: list[dict] = []
+                for x, y, txt in sorted(words, key=lambda t: (t[1], t[0])):
+                    if not rows or abs(y - rows[-1]["y"]) > 0.018:
+                        rows.append({"y": y, "toks": [(x, txt)]})
+                    else:
+                        rows[-1]["toks"].append((x, txt))
+
+                in_table = False
+                for r in rows:
+                    toks = sorted(r["toks"], key=lambda t: t[0])
+                    line_txt = " ".join(t[1] for t in toks)
+                    rlow = line_txt.lower()
+                    if any(k in rlow for k in ("leistungsart", "aufwendung", "beihilfe", "satz", "prozent")) and not in_table and "antragsnummer" not in rlow and "bescheiddatum" not in rlow and "belastungsgrenze" not in rlow:
+                        in_table = True
+                        continue
+                    if "zwischensumme" in rlow or "summe:" in rlow or "belastungsgrenze" in rlow:
+                        in_table = False
+                        continue
+                    if not in_table:
+                        continue
+
+                    def _band_num(xmin: float, xmax: float) -> float | None:
+                        for tx, tt in toks:
+                            if xmin <= tx < xmax:
+                                m = re.search(r"(\d[\d.]*[.,]\d{2})", tt)
+                                if m:
+                                    s = m.group(1)
+                                    if "." in s and "," not in s and len(s.split(".")[-1]) == 2:
+                                        s = s.replace(".", ",", 1)
+                                    v = _parse_de_num(s)
+                                    if v is not None:
+                                        return v
+                        return None
+
+                    rech = _band_num(0.36, 0.445)
+                    vers = _band_num(0.445, 0.495) or 0.0
+                    ant = _band_num(0.665, 0.735)
+                    if ant is None:
+                        ant = _band_num(0.57, 0.635)
+                    if rech is None or ant is None:
+                        continue
+
+                    # Parse date tokens in column 0.12..0.25 (tolerating OCR '-' / ':' separators)
+                    d_iso = None
+                    joined_dates = " ".join(t[1] for t in toks if 0.12 <= t[0] < 0.25)
+                    cleaned_d = re.sub(r"[-:;]", ".", joined_dates)
+                    cleaned_d = re.sub(r"(\d{2}\.\d{2})\s+(\d{4})", r"\1.\2", cleaned_d)
+                    for dm in re.findall(r"(\d{2})\.(\d{2})\.(\d{4})", cleaned_d):
+                        cand_d = _valid_iso_date(int(dm[2]), int(dm[1]), int(dm[0]))
+                        if cand_d:
+                            d_iso = cand_d
+                            break
+
+                    first_col = " ".join(t[1] for t in toks if t[0] < 0.12)
+                    bm = re.search(r"(\d{1,3})", first_col)
+                    beleg_nr = int(bm.group(1)) if bm else 0
+                    person = "Dieter" if re.search(r"\bD\b", first_col) else "Andrea"
+                    lart_tok = " ".join(t[1] for t in toks if 0.22 <= t[0] < 0.28)
+                    lm = re.search(r"\b(AB|ZB|RP|ST|HB)\b", lart_tok)
+                    items.append(
+                        {
+                            "beleg_nr": beleg_nr,
+                            "person": person,
+                            "rechnungsdatum": d_iso,
+                            "leistungsart": lm.group(1) if lm else "",
+                            "rechnungsbetrag": rech,
+                            "versicherungsleistung": vers,
+                            "beihilfesatz": 70,
+                            "anteil_beihilfe": ant,
+                            "ignored_placeholder": bool(rech <= 0.05 and ant == 0.0),
+                        }
+                    )
+    return items
+
+
+def _call_ollama_vision_json(img_path: Path, prompt: str, model: str = "gemma3:latest") -> dict | None:
+    """Send one PNG image to local Ollama Vision and parse JSON response."""
+    img_b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+    req_obj = {
+        "model": model,
+        "prompt": prompt,
+        "format": "json",
+        "images": [img_b64],
+        "stream": False,
+        "think": False,
+        "keep_alive": "15m",
+        "options": {"temperature": 0.0, "num_predict": 2048, "num_ctx": 8192},
+    }
+    payload = json.dumps(req_obj).encode("utf-8")
+    for url in ("http://192.168.2.19:11434/api/generate", "http://127.0.0.1:11434/api/generate"):
+        try:
+            req = urllib.request.Request(
+                url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+            )
+            to = 5.0 if "192.168." in url else 180.0
+            with urllib.request.urlopen(req, timeout=to) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+                parsed = json.loads(raw.get("response", "{}"))
+                if isinstance(parsed, dict):
+                    return parsed
+        except Exception:
+            continue
+    return None
+
+
+def _parse_lbv_calc_vision(pdf_path: Path) -> dict | None:
+    """Auto-orient scanned LBV Berechnung pages and extract structured lines via Ollama Vision."""
+    import pymupdf
+
+    prompt = """You are extracting an exact German LBV NRW Beihilfe "Berechnung" table from an upright scan.
+Return ONLY a valid JSON object with these keys:
+- "antragsnummer": string (e.g. "165") or null
+- "beihilfe_nr": string (e.g. "3426727") or null
+- "bescheiddatum": "YYYY-MM-DD" or "DD.MM.YYYY" or null
+- "recipient_person": "Andrea" or "Dieter" (from Vorname) or null
+- "cumulative_beihilfe": float (from "Beihilfe:" summary on right) or null
+- "letzter_ueberweisungsbetrag": float (from "letzter Überweisungsbetrag:") or null
+- "ueberweisungsbetrag": float (from final "Überweisungsbetrag:" line at bottom right) or null
+- "line_items": array of row objects from the table on this page (omit if page has no Beleg rows):
+  {
+    "beleg_nr": int,
+    "person": "Andrea" if column "Empfänger" is "A" else "Dieter",
+    "rechnungsdatum": "DD.MM.YYYY",
+    "leistungsart": string (e.g. "AB", "ZB", "RP"),
+    "rechnungsbetrag": float,
+    "versicherungsleistung": float,
+    "beihilfesatz": int (e.g. 70),
+    "anteil_beihilfe": float
+  }
+Read numbers carefully (comma is decimal separator in German: e.g. 36,08 -> 36.08, 25,26 -> 25.26, 0,01 -> 0.01). Keep all rows including 0.01/0.02 rows."""
+
+    merged_items: list[dict] = []
+    header: dict = {}
+    with tempfile.TemporaryDirectory(prefix="lbv_vis_") as tmpdir:
+        tmp = Path(tmpdir)
+        with pymupdf.open(str(pdf_path)) as doc:
+            for idx, page in enumerate(doc, start=1):
+                img_p = tmp / f"p{idx}.png"
+                page.get_pixmap(dpi=165).save(str(img_p))
+                _auto_orient_image(img_p)
+                # Quick Tesseract check: skip summary-only pages like "Belastungsgrenze" with no Beleg table
+                if idx > 1 and shutil.which("tesseract"):
+                    try:
+                        qt = subprocess.run(
+                            ["tesseract", str(img_p), "stdout", "-l", "deu+eng", "--psm", "6"],
+                            capture_output=True, text=True, timeout=20,
+                        ).stdout.lower()
+                        if "belastungsgrenze" in qt and "zwischensumme" not in qt and "überweisungsbetrag" not in qt and "uberweisungsbetrag" not in qt:
+                            continue
+                    except Exception:
+                        pass
+                parsed = _call_ollama_vision_json(img_p, prompt)
+                if not parsed:
+                    continue
+                for k in (
+                    "antragsnummer",
+                    "beihilfe_nr",
+                    "bescheiddatum",
+                    "recipient_person",
+                    "cumulative_beihilfe",
+                    "letzter_ueberweisungsbetrag",
+                    "ueberweisungsbetrag",
+                ):
+                    if parsed.get(k) is not None and not header.get(k):
+                        header[k] = parsed[k]
+                for it in parsed.get("line_items") or []:
+                    rech = _coerce_float(it.get("rechnungsbetrag"))
+                    ant = _coerce_float(it.get("anteil_beihilfe"))
+                    d_iso = _coerce_iso_date(it.get("rechnungsdatum"))
+                    if rech is None or ant is None:
+                        continue
+                    merged_items.append(
+                        {
+                            "beleg_nr": int(it.get("beleg_nr") or 0),
+                            "person": "Dieter" if str(it.get("person") or "").lower().startswith("d") else "Andrea",
+                            "rechnungsdatum": d_iso,
+                            "leistungsart": str(it.get("leistungsart") or "").strip(),
+                            "rechnungsbetrag": rech,
+                            "versicherungsleistung": _coerce_float(it.get("versicherungsleistung")) or 0.0,
+                            "beihilfesatz": int(it.get("beihilfesatz") or 70),
+                            "anteil_beihilfe": ant,
+                            "ignored_placeholder": bool(rech <= 0.05 and ant == 0.0),
+                        }
+                    )
+    if not merged_items and not header:
+        return None
+    header["line_items"] = merged_items
+    return header
+
+
+def parse_lbv_beihilfebescheid(
+    pdf_path: Path | None,
+    raw_text: str | None = None,
+    file_name: str | None = None,
+    use_vision: bool = True,
+) -> dict | None:
+    """
+    Parse an LBV NRW Beihilfebescheid or Berechnung PDF.
+    Handles native digital PDFs (Beihilfe NRW App), upright OCR text, and rotated
+    paper Berechnung scans (via auto-oriented Ollama Vision + sha256 disk cache).
+    """
+    text = raw_text or ""
+    fname = file_name or (pdf_path.name if pdf_path else "")
+    native_text = ""
+    if pdf_path and pdf_path.exists():
+        try:
+            native_text, _ = extract_text_native(pdf_path)
+            if not text and native_text:
+                text = native_text
+        except Exception:
+            pass
+
+    blob = f"{fname}\n{text}\n{native_text}".lower()
+    compact = re.sub(r"\s+", "", blob)
+    if "debeka" in compact and "leistungsmitteilung" in compact:
+        return None
+    is_lbv = bool(
+        re.search(
+            r"landesamt\s+f[üu]r\s+besoldung\s+und\s+versorgung|\blbv\s+nrw\b|beihilfe-?(?:nr\.?|nummer)|beihilfebescheid|beihilfef[äa]hige\s+aufwendung|belastungsgrenze",
+            blob,
+        )
+    )
+    if not is_lbv:
+        return None
+
+    is_calc_sheet = ("berechnung" in blob) or ("_calc" in fname.lower()) or ("zwischensumme" in blob)
+    is_info_letter = bool(
+        not is_calc_sheet
+        and (
+            "_letter" in fname.lower()
+            or (
+                "festsetzungsentscheidung" in blob
+                and ("weitere beihilfe" in blob or "nachberechnet" in blob or "schriftverkehr" in blob)
+            )
+        )
+    )
+
+    # Extract header fields from OCR/native text
+    m_antr = re.search(r"Antragsnummer\s*[:\s]+(\d+)", text, flags=re.IGNORECASE)
+    antragsnummer = m_antr.group(1) if m_antr else None
+    m_bnr = re.search(r"Beihilfe-?(?:Nr\.?|nummer)\s*[:\s]+(\d+)", text, flags=re.IGNORECASE)
+    beihilfe_nr = m_bnr.group(1) if m_bnr else None
+    m_bdat = re.search(r"Bescheiddatum\s*[:\s]+(\d{2}\.\d{2}\.\d{4})", text, flags=re.IGNORECASE)
+    doc_date = _de_date_to_iso(m_bdat.group(1)) if m_bdat else None
+    if not doc_date:
+        dates = _extract_dates_ordered(text[:1200])
+        doc_date = dates[0] if dates else None
+
+    m_cum = re.search(r"\bBeihilfe\s*:[\s:]*([\d.]+,\d{2})\s*€?", text, flags=re.IGNORECASE)
+    cum_beihilfe = _parse_de_num(m_cum.group(1)) if m_cum else None
+    m_prev = re.search(
+        r"(?:letzter|bereits\s+gezahlten)\s+(?:[ÜU]berweisungsbetrag|Beihilfe(?:\s+von)?)\s*[:\s]*([\d.]+,\d{2})",
+        text,
+        flags=re.IGNORECASE,
+    )
+    prev_payout = _parse_de_num(m_prev.group(1)) if m_prev else None
+    m_pay = re.search(
+        r"(?:weitere\s+Beihilfe\s+(?:in\s+\S+\s+)?von\s+|Beihilfe\s+in\s+\S+\s+von\s+|(?<!letzter\s)(?<!letzten\s)[ÜU]berweisungsbetrag\s*[:\s]+)([\d.]+,\d{2})",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    payout_amount = _parse_de_num(m_pay.group(1)) if m_pay else None
+    if payout_amount is None and cum_beihilfe is not None and prev_payout is not None:
+        payout_amount = round(cum_beihilfe - prev_payout, 2)
+
+    rec_person = "Andrea" if "andrea" in blob else ("Dieter" if "dieter" in blob else "Andrea")
+    line_items: list[dict] = []
+
+    if is_calc_sheet and pdf_path and pdf_path.exists():
+        # Check sha256 disk cache first
+        cache_dir = Path(__file__).resolve().parent / "logs" / "lbv_cache"
+        cache_file = cache_dir / f"{compute_sha256(pdf_path)}.json"
+        cached: dict | None = None
+        if cache_file.exists():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached = None
+
+        if cached:
+            line_items = cached.get("line_items") or []
+            payout_amount = _coerce_float(cached.get("ueberweisungsbetrag")) if cached.get("ueberweisungsbetrag") is not None else payout_amount
+            prev_payout = _coerce_float(cached.get("letzter_ueberweisungsbetrag")) if cached.get("letzter_ueberweisungsbetrag") is not None else prev_payout
+            cum_beihilfe = _coerce_float(cached.get("cumulative_beihilfe")) if cached.get("cumulative_beihilfe") is not None else cum_beihilfe
+            antragsnummer = cached.get("antragsnummer") or antragsnummer
+            beihilfe_nr = cached.get("beihilfe_nr") or beihilfe_nr
+            doc_date = _coerce_iso_date(cached.get("bescheiddatum")) or doc_date
+            rec_person = cached.get("recipient_person") or rec_person
+        else:
+            if len(native_text.strip()) >= 80:
+                line_items = _parse_lbv_calc_native(pdf_path)
+            if not line_items:
+                line_items = _parse_lbv_calc_tsv(pdf_path)
+            if not line_items and use_vision:
+                vis = _parse_lbv_calc_vision(pdf_path)
+                if vis:
+                    line_items = vis.get("line_items") or []
+                    if payout_amount is None and vis.get("ueberweisungsbetrag") is not None:
+                        payout_amount = _coerce_float(vis["ueberweisungsbetrag"])
+                    if prev_payout is None and vis.get("letzter_ueberweisungsbetrag") is not None:
+                        prev_payout = _coerce_float(vis["letzter_ueberweisungsbetrag"])
+                    if cum_beihilfe is None and vis.get("cumulative_beihilfe") is not None:
+                        cum_beihilfe = _coerce_float(vis["cumulative_beihilfe"])
+                    antragsnummer = antragsnummer or vis.get("antragsnummer")
+                    beihilfe_nr = beihilfe_nr or vis.get("beihilfe_nr")
+                    doc_date = doc_date or _coerce_iso_date(vis.get("bescheiddatum"))
+                    rec_person = rec_person or vis.get("recipient_person")
+            if line_items:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(
+                    json.dumps(
+                        {
+                            "antragsnummer": antragsnummer,
+                            "beihilfe_nr": beihilfe_nr,
+                            "bescheiddatum": doc_date,
+                            "recipient_person": rec_person,
+                            "cumulative_beihilfe": cum_beihilfe,
+                            "letzter_ueberweisungsbetrag": prev_payout,
+                            "ueberweisungsbetrag": payout_amount,
+                            "line_items": line_items,
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+    if is_info_letter:
+        doc_type = "Beihilfe_Information"
+        payment_status = "not_applicable"
+    else:
+        doc_type = "insurance_refund"
+        payment_status = "refund"
+
+    return {
+        "is_lbv": True,
+        "is_calc_sheet": is_calc_sheet,
+        "is_info_letter": is_info_letter,
+        "doc_type": doc_type,
+        "payment_status": payment_status,
+        "sender_name": "LBV NRW",
+        "doc_date": doc_date,
+        "reference_number": antragsnummer or beihilfe_nr,
+        "antragsnummer": antragsnummer,
+        "beihilfe_nr": beihilfe_nr,
+        "total_amount": payout_amount,
+        "cumulative_beihilfe": cum_beihilfe,
+        "letzter_ueberweisungsbetrag": prev_payout,
+        "recipient_person": rec_person,
         "line_items": line_items,
     }
 

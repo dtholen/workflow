@@ -1,0 +1,16 @@
+{
+  "id": 3,
+  "topic": "Stmt #53 — Debeka Krankenversicherungsverein a. G. (643.43 EUR)",
+  "type": "todo",
+  "status": "deleted",
+  "body": "test",
+  "due_date": "2026-12-30",
+  "mail_address": "dieter.tholen@web.de",
+  "mail_remark": "dieter.tholen@web.de",
+  "mail_sent_at": null,
+  "statement_id": 53,
+  "doc_id": 64,
+  "created_at": "2026-12-23T12:05:38",
+  "updated_at": "2026-12-23T12:12:41",
+  "json_path": "/mnt/VideoCut/projects/media/work/PDF_Workflow/notes/note_0003.json"
+}

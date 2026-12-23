@@ -267,6 +267,28 @@ CREATE TABLE IF NOT EXISTS reimbursements (
 CREATE INDEX IF NOT EXISTS idx_reimb_item ON reimbursements(batch_item_id);
 CREATE INDEX IF NOT EXISTS idx_reimb_doc ON reimbursements(doc_id);
 CREATE INDEX IF NOT EXISTS idx_reimb_notif ON reimbursements(notification_doc_id);
+
+-- 15. Financial ledger notes (JSON file + DB reference)
+CREATE TABLE IF NOT EXISTS ledger_notes (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    statement_id    INTEGER REFERENCES statements(id) ON DELETE SET NULL,
+    doc_id          INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+    topic           TEXT NOT NULL,
+    note_type       TEXT NOT NULL DEFAULT 'todo',
+    status          TEXT NOT NULL DEFAULT 'new'
+                    CHECK(status IN ('new', 'in work', 'done', 'deleted')),
+    body            TEXT NOT NULL DEFAULT '',
+    due_date        TEXT,
+    mail_address    TEXT NOT NULL DEFAULT 'dieter.tholen@web.de',
+    mail_sent_at    TEXT,
+    json_path       TEXT NOT NULL DEFAULT '',
+    created_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_notes_status ON ledger_notes(status);
+CREATE INDEX IF NOT EXISTS idx_ledger_notes_stmt ON ledger_notes(statement_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_notes_due ON ledger_notes(due_date);
 """
 
 INITIAL_CONTEXTS = [
@@ -328,6 +350,17 @@ INITIAL_WORKFLOWS = [
             {"step": 2, "action": "create_statement", "params": {"direction": "credit", "sign": 1, "booking_status": "booked"}},
             {"step": 3, "action": "link_refund_candidate", "params": {"match_context": "Medical_Health", "lookback_days": 180}}
         ]
+    },
+    {
+        "workflow_id": "wf_beihilfe_info",
+        "name": "Beihilfe Information Letter (Archive Only)",
+        "description": "Archives explanatory Beihilfe letter under Medical_Health/refunds without creating a ledger statement.",
+        "priority": 35,
+        "trigger": {"doc_type": "Beihilfe_Information", "context_in": ["Medical_Health"]},
+        "execution_mode": "on_verify",
+        "steps": [
+            {"step": 1, "action": "move_or_copy_file", "params": {"mode": "copy", "target_dir": "/home/dtholen/archive/{year}/Medical_Health/refunds", "filename_template": "{doc_date}_info_{sender}_{ref}.pdf"}}
+        ]
     }
 ]
 
@@ -338,6 +371,7 @@ def ensure_directories(dry_run: bool = False) -> None:
         BASE_DIR / "qr_codes",
         BASE_DIR / "logs",
         BASE_DIR / "test_data",
+        BASE_DIR / "notes",
     ]
     for d in dirs:
         if dry_run:
@@ -421,6 +455,13 @@ def ensure_batch_processes_schema(conn: sqlite3.Connection) -> None:
         )
 
 
+def ensure_ledger_notes_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add newer ledger_notes columns."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(ledger_notes)").fetchall()}
+    if cols and "mail_sent_at" not in cols:
+        conn.execute("ALTER TABLE ledger_notes ADD COLUMN mail_sent_at TEXT")
+
+
 def run_migration(db_path: Path, dry_run: bool = False, skip_backup: bool = False) -> None:
     ensure_directories(dry_run=dry_run)
     if not skip_backup:
@@ -435,6 +476,7 @@ def run_migration(db_path: Path, dry_run: bool = False, skip_backup: bool = Fals
         conn.executescript(SCHEMA_SQL)
         ensure_document_columns(conn)
         ensure_batch_processes_schema(conn)
+        ensure_ledger_notes_columns(conn)
 
         for name, desc, seeds in INITIAL_CONTEXTS:
             conn.execute(

@@ -35,6 +35,7 @@ VALID_DOC_TYPES = {
     "invoice",
     "prescription",
     "insurance_refund",
+    "Beihilfe_Information",
     "order",
     "confirmation",
     "letter",
@@ -694,6 +695,33 @@ def classify_documents(
                 if debeka_meta.get("reference_number"):
                     reference_number = debeka_meta["reference_number"]
                 reason += f" | Debeka ({len(debeka_meta.get('line_items') or [])} pos)"
+
+            lbv_meta = (
+                ingest_docs.parse_lbv_beihilfebescheid(
+                    Path(doc["file_path"]) if doc["file_path"] else None,
+                    raw_text,
+                    file_name=doc["file_name"],
+                )
+                if not debeka_meta
+                else None
+            )
+            if lbv_meta:
+                doc_type = lbv_meta["doc_type"]
+                payment_status = lbv_meta["payment_status"]
+                if lbv_meta.get("sender_name"):
+                    sender_name = lbv_meta["sender_name"]
+                if lbv_meta.get("doc_date"):
+                    doc_date = lbv_meta["doc_date"]
+                if lbv_meta.get("total_amount") is not None:
+                    total_amount = lbv_meta["total_amount"]
+                if lbv_meta.get("reference_number"):
+                    reference_number = lbv_meta["reference_number"]
+                med_row = next((c for c in contexts if c["name"] == "Medical_Health"), None)
+                if med_row:
+                    stats_result["top_context_id"] = med_row["id"]
+                    stats_result["top_context_name"] = med_row["name"]
+                    stats_result["confidence"] = max(float(stats_result.get("confidence") or 0.0), 0.95)
+                reason += f" | LBV Beihilfe ({len(lbv_meta.get('line_items') or [])} pos)"
 
             candidate_ibans = [x for x in ([iban] + signals["all_ibans"]) if x]
             if not sender_name:

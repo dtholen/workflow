@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import smtplib
 import sqlite3
 import sys
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
+from email.message import EmailMessage
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +32,10 @@ DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8082
 QR_DIR = PDF_WORKFLOW_DIR / "qr_codes"
 PM4PY_DIR = PDF_WORKFLOW_DIR / "pm4py_output"
+NOTES_DIR = PDF_WORKFLOW_DIR / "notes"
+SMTP_CONFIG_PATH = Path.home() / ".config" / "pdf-workflow" / "smtp.json"
+VALID_NOTE_STATUSES = ("new", "in work", "done", "deleted")
+DEFAULT_NOTE_MAIL = "dieter.tholen@web.de"
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -354,14 +360,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <div id="ledgerView">
+  <div class="batch-card" id="ledgerNotesPanel" style="margin-bottom:14px;">
+    <div class="batch-head" style="margin-bottom:8px;padding-bottom:8px;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;font-size:16px;">Ledger Notes &amp; To-Dos</h2>
+        <span class="badge b-ctx" id="notesSummaryBadge">0 shown</span>
+        <span id="notesStmtFilterBadge" style="display:none;font-size:12px;"></span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="notesStatusFilter" title="Filter notes by status" onchange="loadLedgerNotes()">
+          <option value="active">Active (new / in work)</option>
+          <option value="non_deleted">All (excl. deleted)</option>
+          <option value="new">new</option>
+          <option value="in work">in work</option>
+          <option value="done">done</option>
+          <option value="deleted">deleted</option>
+          <option value="all">all</option>
+        </select>
+        <button class="btn btn-primary" title="Create a new ledger note (stored as JSON + DB)" onclick="openNoteModal()">+ Add Note</button>
+      </div>
+    </div>
+    <div style="overflow:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>ID / JSON</th>
+            <th>Topic &amp; Body</th>
+            <th>Type</th>
+            <th>Status</th>
+            <th>Due Date</th>
+            <th>Mail Remark</th>
+            <th>Created / Updated</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="notesBody"></tbody>
+      </table>
+    </div>
+  </div>
+
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
     <h2 style="margin:0;font-size:17px;">Financial Statements &amp; SEPA EPC QR Codes</h2>
-    <div style="display:flex;gap:10px;align-items:center;">
-      <label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer;" title="Group matched refunds with their linked invoice statements directly underneath">
-        <input type="checkbox" id="ledgerGroupMatched" checked onchange="loadStatements()" />
-        <span>Group matched refunds first</span>
-      </label>
-      <button class="btn" title="Reload financial statements and QR code links from the database" onclick="loadStatements()">Refresh Ledger</button>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <select id="ledgerViewMode" title="Switch how refunds and invoices are grouped" onchange="loadStatements()">
+        <option value="refunds">View: Refund → Invoices (Default)</option>
+        <option value="invoices">View: Invoice → Refunds (Control)</option>
+        <option value="flat">View: Flat Chronological</option>
+      </select>
+      <button class="btn" title="Reload financial statements, QR code links, and ledger notes" onclick="loadLedgerTab()">Refresh Ledger</button>
     </div>
   </div>
   <table>
@@ -457,8 +503,81 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="modal-backdrop" id="noteModal">
+  <div class="modal-card" style="max-width:560px;">
+    <h3 id="noteModalTitle">Add Ledger Note</h3>
+    <p id="noteModalMeta" style="font-size:11px;margin-bottom:10px;"></p>
+    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;">
+      <div class="field">
+        <label>Topic *</label>
+        <input type="text" id="nTopic" placeholder="e.g. Follow up with LBV on batch 261222#1" />
+      </div>
+      <div class="grid-3">
+        <div class="field">
+          <label>Type</label>
+          <input type="text" id="nType" list="noteTypeSuggestions" value="todo" />
+          <datalist id="noteTypeSuggestions">
+            <option value="todo"></option>
+            <option value="follow_up"></option>
+            <option value="done_log"></option>
+            <option value="lbv"></option>
+            <option value="debeka"></option>
+            <option value="dispute"></option>
+            <option value="reminder"></option>
+            <option value="info"></option>
+          </datalist>
+        </div>
+        <div class="field">
+          <label>Status</label>
+          <select id="nStatus">
+            <option value="new">new</option>
+            <option value="in work">in work</option>
+            <option value="done">done</option>
+            <option value="deleted">deleted</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Due Date</label>
+          <input type="date" id="nDueDate" />
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="field">
+          <label>Send To (Mail Address)</label>
+          <input type="text" id="nMail" placeholder="dieter.tholen@web.de" />
+        </div>
+        <div class="field">
+          <label>Linked Statement (optional)</label>
+          <select id="nStmtId"><option value="">(General Ledger Note)</option></select>
+        </div>
+      </div>
+      <div class="field">
+        <label>Body</label>
+        <textarea id="nBody" rows="4" style="width:100%;border:1px solid var(--border);border-radius:6px;padding:8px;resize:vertical;" placeholder="What needs to be done or what was done..."></textarea>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+        <input type="checkbox" id="nSendMail" checked />
+        <span>Send email to this address on Save</span>
+      </label>
+    </div>
+    <div class="actions-row" style="justify-content:space-between;align-items:center;">
+      <div>
+        <button class="btn btn-danger" id="btnModalDeleteNote" style="display:none;" onclick="softDeleteNoteFromModal()">Delete Note</button>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="closeNoteModal()">Cancel</button>
+        <button class="btn btn-primary" onclick="saveNoteModal()">Save Note</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
-let state = { overview: null, docs: [], selectedId: null, viewerMode: 'pdf', currentDoc: null, prepDocs: [], batchesData: null };
+let state = {
+  overview: null, docs: [], selectedId: null, viewerMode: 'pdf', currentDoc: null,
+  prepDocs: [], batchesData: null, ledgerStatements: [], ledgerNotes: [],
+  notesStmtFilter: null, editingNoteId: null, smtpConfigured: false
+};
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -485,7 +604,7 @@ function switchTab(tab) {
   document.getElementById('tabPm4pyBtn').classList.toggle('active', tab === 'pm4py');
   if (tab === 'prep') loadPrepCandidates();
   if (tab === 'batches') loadBatches();
-  if (tab === 'ledger') loadStatements();
+  if (tab === 'ledger') loadLedgerTab();
   if (tab === 'pm4py') loadPm4pyStatus();
 }
 
@@ -569,7 +688,8 @@ async function selectDoc(id) {
     return `<option value="${c.id}" ${sel}>${esc(c.name)}</option>`;
   }).join('');
 
-  const docTypes = ['invoice','prescription','insurance_refund','order','confirmation','letter','other'];
+  const docTypes = ['invoice','prescription','insurance_refund','Beihilfe_Information','order','confirmation','letter','other'];
+  if (d.doc_type && !docTypes.includes(d.doc_type)) docTypes.unshift(d.doc_type);
   const payStatuses = ['unpaid','already_paid','refund','not_applicable','unknown'];
   const confPct = d.suggestion_confidence != null ? Math.round(d.suggestion_confidence * 100) + '%' : '?';
 
@@ -1057,9 +1177,14 @@ function _renderLedgerRow(s, opts = {}) {
   const qrCell = s.qr_code_path
     ? `<a href="/api/qr/${encodeURIComponent(s.qr_code_path.split('/').pop())}" target="_blank">View QR</a>`
     : '—';
-  const actionBtn = s.booking_status === 'to_be_paid'
+  const markBtn = s.booking_status === 'to_be_paid'
     ? `<button class="btn btn-ok" style="padding:3px 8px;font-size:11px;" title="Mark this statement as paid (updates status from to_be_paid to paid)" onclick="markPaid(${s.id})">Mark Paid</button>`
-    : '—';
+    : '';
+  const noteBadgeBtn = (s.note_count || 0) > 0
+    ? `<button class="btn ${s.active_note_count > 0 ? 'btn-warn' : ''}" style="padding:3px 7px;font-size:11px;" title="Show notes linked to statement #${s.id}" onclick="filterNotesByStmt(${s.id})">Notes (${s.note_count})</button>`
+    : '';
+  const addNoteBtn = `<button class="btn" style="padding:3px 7px;font-size:11px;" title="Add a note linked to statement #${s.id}" onclick="openNoteModal(null, ${s.id})">+ Note</button>`;
+  const actionCell = `<div style="display:flex;gap:4px;align-items:center;flex-wrap:wrap;">${markBtn}${noteBadgeBtn}${addNoteBtn}</div>`;
   const linkInfo = opts.linkBadge || '';
   const trClass = opts.rowClass ? ` class="${opts.rowClass}"` : '';
   return `<tr${trClass}>
@@ -1072,33 +1197,332 @@ function _renderLedgerRow(s, opts = {}) {
     <td class="${amtCls}">${Number(s.amount).toFixed(2)} ${esc(s.currency)}</td>
     <td><span class="badge ${s.booking_status==='to_be_paid'?'b-pending':'b-verified'}">${esc(s.booking_status)}</span>${linkInfo}</td>
     <td>${qrCell}</td>
-    <td>${actionBtn}</td>
+    <td>${actionCell}</td>
   </tr>`;
+}
+
+async function loadLedgerTab() {
+  await Promise.all([loadStatements(), loadLedgerNotes()]);
+}
+
+function _defaultDueDateStr() {
+  const d = new Date(Date.now() + 7 * 86400000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function _noteStatusBadgeCls(st) {
+  if (st === 'new') return 'b-pending';
+  if (st === 'in work') return 'b-ctx';
+  if (st === 'done') return 'b-verified';
+  return 'b-ignored';
+}
+
+async function loadLedgerNotes() {
+  const statusFilter = document.getElementById('notesStatusFilter')?.value || 'active';
+  let url = '/api/notes?status=' + encodeURIComponent(statusFilter);
+  if (state.notesStmtFilter) url += '&statement_id=' + encodeURIComponent(state.notesStmtFilter);
+  const data = await api(url);
+  const notes = data.notes || [];
+  state.ledgerNotes = notes;
+  state.smtpConfigured = Boolean(data.smtp_configured);
+
+  document.getElementById('notesSummaryBadge').textContent = `${notes.length} shown`;
+  const stmtBadgeEl = document.getElementById('notesStmtFilterBadge');
+  const smtpText = state.smtpConfigured
+    ? `<span class="badge b-verified" title="SMTP active via ${esc(data.smtp_config_path || '')}">SMTP Ready</span>`
+    : `<span class="badge b-pending" title="${esc(data.smtp_reason || 'Configure password in ~/.config/pdf-workflow/smtp.json')}">SMTP: Setup Needed</span>`;
+  if (state.notesStmtFilter) {
+    stmtBadgeEl.style.display = 'inline-flex';
+    stmtBadgeEl.innerHTML = `${smtpText} <span class="badge b-ctx" style="margin-left:4px;">Stmt #${state.notesStmtFilter} <a href="#" onclick="event.preventDefault();clearNotesStmtFilter()" style="margin-left:4px;text-decoration:none;color:inherit;">✕</a></span>`;
+  } else {
+    stmtBadgeEl.style.display = 'inline-flex';
+    stmtBadgeEl.innerHTML = smtpText;
+  }
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const tbody = document.getElementById('notesBody');
+  if (!notes.length) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--muted);padding:12px;">No notes match this filter. Click <b>+ Add Note</b> to add one.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = notes.map(n => {
+    const isOverdue = n.due_date && n.due_date < todayIso && (n.status === 'new' || n.status === 'in work');
+    const dueHtml = n.due_date
+      ? `<span class="badge ${isOverdue ? 'b-resub' : 'b-ignored'}" title="${isOverdue ? 'Overdue' : 'Due date'}">${esc(n.due_date)}</span>`
+      : '—';
+    const stmtLink = n.statement_id
+      ? `<span class="badge b-ctx" title="${esc(n.statement_counterparty || '')}">Stmt #${n.statement_id}${n.statement_amount != null ? ' (' + Number(n.statement_amount).toFixed(2) + ')' : ''}</span>`
+      : '';
+    const docLink = n.doc_id
+      ? `<a href="#" style="font-size:11px;" onclick="event.preventDefault();openDocInReview(${n.doc_id})">Doc #${n.doc_id}</a>`
+      : '';
+    const delRestoreBtn = n.status !== 'deleted'
+      ? `<button class="btn btn-danger" style="padding:3px 7px;font-size:11px;" title="Mark note as deleted (keeps JSON file & DB record)" onclick="deleteLedgerNote(${n.id})">Delete</button>`
+      : `<button class="btn" style="padding:3px 7px;font-size:11px;" title="Restore note back to status new" onclick="quickNoteStatus(${n.id}, 'new')">Restore</button>`;
+    return `<tr style="${n.status==='deleted' ? 'opacity:0.6;' : ''}">
+      <td style="white-space:nowrap;">
+        <b>#${n.id}</b>
+        <div><a href="/api/note/${n.id}/json" target="_blank" style="font-size:11px;" title="${esc(n.json_path || '')}">[JSON]</a></div>
+      </td>
+      <td style="max-width:340px;">
+        <div style="font-weight:600;">${esc(n.topic)} ${stmtLink} ${docLink}</div>
+        ${n.body ? `<div style="font-size:12px;color:var(--muted);white-space:pre-wrap;margin-top:3px;">${esc(n.body)}</div>` : ''}
+      </td>
+      <td><span class="badge b-ignored">${esc(n.note_type)}</span></td>
+      <td>
+        <select onchange="quickNoteStatus(${n.id}, this.value)" style="padding:3px 6px;font-size:12px;" title="Update note status">
+          <option value="new" ${n.status==='new'?'selected':''}>new</option>
+          <option value="in work" ${n.status==='in work'?'selected':''}>in work</option>
+          <option value="done" ${n.status==='done'?'selected':''}>done</option>
+          <option value="deleted" ${n.status==='deleted'?'selected':''}>deleted</option>
+        </select>
+      </td>
+      <td style="white-space:nowrap;">${dueHtml}</td>
+      <td>
+        <code style="font-size:11px;">${esc(n.mail_address || '')}</code>
+        ${n.mail_sent_at ? `<div style="font-size:10px;color:var(--ok);">Sent: ${esc(n.mail_sent_at.replace('T', ' ').slice(0, 16))}</div>` : `<div style="font-size:10px;color:var(--muted);">Not sent</div>`}
+      </td>
+      <td style="font-size:11px;color:var(--muted);white-space:nowrap;">
+        <div>C: ${esc((n.created_at || '').replace('T', ' ').slice(0, 16))}</div>
+        <div>U: ${esc((n.updated_at || '').replace('T', ' ').slice(0, 16))}</div>
+      </td>
+      <td style="white-space:nowrap;">
+        <div style="display:flex;gap:4px;">
+          <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="openNoteModal(${n.id})">Edit</button>
+          ${n.status !== 'deleted' ? `<button class="btn btn-primary" style="padding:3px 7px;font-size:11px;" title="Send note via email to ${esc(n.mail_address || '')}" onclick="sendNoteMail(${n.id})">${n.mail_sent_at ? 'Re-send' : 'Send'}</button>` : ''}
+          ${delRestoreBtn}
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function filterNotesByStmt(stmtId) {
+  state.notesStmtFilter = stmtId;
+  const sel = document.getElementById('notesStatusFilter');
+  if (sel && sel.value === 'active') sel.value = 'non_deleted';
+  loadLedgerNotes();
+  document.getElementById('ledgerNotesPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function clearNotesStmtFilter() {
+  state.notesStmtFilter = null;
+  loadLedgerNotes();
+}
+
+function _populateNoteStmtDropdown(selectedStmtId) {
+  const sel = document.getElementById('nStmtId');
+  const opts = ['<option value="">(General Ledger Note)</option>'];
+  for (const s of (state.ledgerStatements || [])) {
+    const lbl = `#${s.id} · ${s.statement_date || ''} · ${(s.counterparty || '').slice(0, 28)} (${Number(s.amount).toFixed(2)} ${s.currency || 'EUR'})`;
+    opts.push(`<option value="${s.id}" ${Number(selectedStmtId) === Number(s.id) ? 'selected' : ''}>${esc(lbl)}</option>`);
+  }
+  sel.innerHTML = opts.join('');
+}
+
+function openNoteModal(noteId = null, prefillStmtId = null) {
+  state.editingNoteId = noteId;
+  const note = noteId ? (state.ledgerNotes || []).find(n => Number(n.id) === Number(noteId)) : null;
+  const delBtn = document.getElementById('btnModalDeleteNote');
+  const metaEl = document.getElementById('noteModalMeta');
+  if (note) {
+    document.getElementById('noteModalTitle').textContent = `Edit Note #${note.id}`;
+    document.getElementById('nTopic').value = note.topic || '';
+    document.getElementById('nType').value = note.note_type || 'todo';
+    document.getElementById('nStatus').value = note.status || 'new';
+    document.getElementById('nDueDate').value = note.due_date || '';
+    document.getElementById('nMail').value = note.mail_address || 'dieter.tholen@web.de';
+    document.getElementById('nBody').value = note.body || '';
+    _populateNoteStmtDropdown(note.statement_id || '');
+    metaEl.innerHTML = `Created: <b>${esc(note.created_at)}</b> · Updated: <b>${esc(note.updated_at)}</b>${note.mail_sent_at ? ` · Sent: <b>${esc(note.mail_sent_at)}</b>` : ''} · JSON: <a href="/api/note/${note.id}/json" target="_blank">${esc(note.json_path || '')}</a>`;
+    document.getElementById('nSendMail').checked = false;
+    delBtn.style.display = note.status !== 'deleted' ? 'inline-block' : 'none';
+  } else {
+    document.getElementById('noteModalTitle').textContent = prefillStmtId ? `New Note for Statement #${prefillStmtId}` : 'New Ledger Note';
+    const stmt = prefillStmtId ? (state.ledgerStatements || []).find(s => Number(s.id) === Number(prefillStmtId)) : null;
+    document.getElementById('nTopic').value = stmt ? `Stmt #${stmt.id} — ${stmt.counterparty || 'Statement'} (${Number(stmt.amount).toFixed(2)} EUR)` : '';
+    document.getElementById('nType').value = 'todo';
+    document.getElementById('nStatus').value = 'new';
+    document.getElementById('nDueDate').value = _defaultDueDateStr();
+    document.getElementById('nMail').value = 'dieter.tholen@web.de';
+    document.getElementById('nBody').value = '';
+    _populateNoteStmtDropdown(prefillStmtId || '');
+    metaEl.textContent = 'Stored as a JSON file in notes/ and referenced in the database.';
+    document.getElementById('nSendMail').checked = true;
+    delBtn.style.display = 'none';
+  }
+  document.getElementById('noteModal').style.display = 'flex';
+  document.getElementById('nTopic').focus();
+}
+
+function closeNoteModal() {
+  document.getElementById('noteModal').style.display = 'none';
+  state.editingNoteId = null;
+}
+
+async function saveNoteModal() {
+  const payload = {
+    topic: document.getElementById('nTopic').value.trim(),
+    type: document.getElementById('nType').value.trim() || 'todo',
+    status: document.getElementById('nStatus').value,
+    due_date: document.getElementById('nDueDate').value || null,
+    mail_address: document.getElementById('nMail').value.trim() || 'dieter.tholen@web.de',
+    statement_id: document.getElementById('nStmtId').value ? Number(document.getElementById('nStmtId').value) : null,
+    body: document.getElementById('nBody').value,
+    send_mail: document.getElementById('nSendMail').checked,
+  };
+  if (!payload.topic) return alert('Please enter a Topic.');
+  let res;
+  if (state.editingNoteId) {
+    res = await api(`/api/note/${state.editingNoteId}`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+  } else {
+    res = await api('/api/notes', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+  }
+  const m = res.mail;
+  if (m && m.sent) {
+    toast(`Note #${res.note.id} saved & emailed to ${m.to}.`);
+  } else if (m && m.error) {
+    toast(`Note #${res.note.id} saved, mail NOT sent: ${m.error}`);
+  } else {
+    toast(`Note #${res.note.id} saved.`);
+  }
+  closeNoteModal();
+  await loadLedgerTab();
+}
+
+async function sendNoteMail(noteId) {
+  try {
+    const res = await api(`/api/note/${noteId}/send_mail`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: '{}',
+    });
+    toast(`Note #${noteId} emailed to ${res.mail.to}.`);
+    await loadLedgerTab();
+  } catch (err) {
+    alert(`Could not send Note #${noteId} email:\n${err.message}`);
+  }
+}
+
+async function quickNoteStatus(noteId, newStatus) {
+  await api(`/api/note/${noteId}`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ status: newStatus }),
+  });
+  toast(`Note #${noteId} status -> ${newStatus}.`);
+  await loadLedgerTab();
+}
+
+async function deleteLedgerNote(noteId) {
+  await api(`/api/note/${noteId}/delete`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  toast(`Note #${noteId} marked deleted.`);
+  await loadLedgerTab();
+}
+
+async function softDeleteNoteFromModal() {
+  if (!state.editingNoteId) return;
+  const nid = state.editingNoteId;
+  closeNoteModal();
+  await deleteLedgerNote(nid);
+}
+
+function _buildCombinedRecoveryBadge(inv, refundsForInv, showSingleLinkAmt = null) {
+  if (!refundsForInv || !refundsForInv.length) return '';
+  const invAbs = Math.abs(Number(inv.amount || 0));
+  const totalAlloc = refundsForInv.reduce((acc, x) => acc + Number(x.allocated_amount || 0), 0);
+  const diff = Number((totalAlloc - invAbs).toFixed(2));
+  const anyExc = refundsForInv.some(x => String(x.match_method || '').includes('exception'));
+  const allSelbst = !anyExc && refundsForInv.every(x => String(x.match_method || '').includes('selbstbehalt'));
+  const countTag = refundsForInv.length > 1 ? `${refundsForInv.length}x ` : '';
+
+  let statusCls = 'b-pending';
+  let statusTxt = `${Math.abs(diff).toFixed(2)} open`;
+  if (Math.abs(diff) <= 0.02 && invAbs > 0) {
+    statusCls = 'b-verified';
+    statusTxt = '100% ✓';
+  } else if (allSelbst) {
+    statusCls = 'b-verified';
+    statusTxt = 'Selbstbehalt ✓';
+  } else if (anyExc || diff > 0.02) {
+    statusCls = 'b-resub';
+    statusTxt = `Diff ${diff >= 0 ? '+' : ''}${diff.toFixed(2)}`;
+  }
+
+  const partBadge = showSingleLinkAmt != null
+    ? ` <span class="badge ${anyExc ? 'b-resub' : 'b-ctx'}" title="Allocated from this refund">↳ +${Number(showSingleLinkAmt).toFixed(2)}</span>`
+    : '';
+  const summaryTitle = refundsForInv.map(x => `Refund #${x.refund_statement_id}: +${Number(x.allocated_amount || 0).toFixed(2)} (${x.match_method || ''})`).join('\n');
+  return `${partBadge} <span class="badge ${statusCls}" title="${esc(summaryTitle)}">${countTag}Total ${totalAlloc.toFixed(2)} / ${invAbs.toFixed(2)} (${statusTxt})</span>`;
 }
 
 async function loadStatements() {
   const data = await api('/api/statements');
   const tbody = document.getElementById('ledgerBody');
   const stmts = data.statements || [];
+  state.ledgerStatements = stmts;
   const links = data.links || [];
-  const groupMode = document.getElementById('ledgerGroupMatched')?.checked ?? true;
-
-  if (!groupMode || !links.length) {
-    tbody.innerHTML = stmts.map(s => _renderLedgerRow(s)).join('');
-    return;
-  }
+  const mode = document.getElementById('ledgerViewMode')?.value || 'refunds';
 
   const byId = new Map(stmts.map(s => [s.id, s]));
   const childrenByRefund = new Map();
+  const refundsByInvoice = new Map();
   const linkedInvoiceIds = new Set();
   for (const lk of links) {
     if (!childrenByRefund.has(lk.refund_statement_id)) childrenByRefund.set(lk.refund_statement_id, []);
     childrenByRefund.get(lk.refund_statement_id).push(lk);
+    if (!refundsByInvoice.has(lk.invoice_statement_id)) refundsByInvoice.set(lk.invoice_statement_id, []);
+    refundsByInvoice.get(lk.invoice_statement_id).push(lk);
     linkedInvoiceIds.add(lk.invoice_statement_id);
   }
 
+  if (mode === 'flat' || !links.length) {
+    tbody.innerHTML = stmts.map(s => _renderLedgerRow(s, {
+      linkBadge: s.amount < 0 ? _buildCombinedRecoveryBadge(s, refundsByInvoice.get(s.id) || []) : ''
+    })).join('');
+    return;
+  }
+
   const htmlRows = [];
-  // 1. Matched groups: Refund first, linked invoice statements directly underneath with tree lines
+  if (mode === 'invoices') {
+    const linkedInvoices = stmts.filter(s => s.amount < 0 && refundsByInvoice.has(s.id));
+    const matchedRefundIds = new Set();
+    for (const inv of linkedInvoices) {
+      const invLinks = refundsByInvoice.get(inv.id) || [];
+      const combBadge = _buildCombinedRecoveryBadge(inv, invLinks);
+      htmlRows.push(_renderLedgerRow(inv, { rowClass: 'ledger-refund-head', linkBadge: combBadge }));
+      invLinks.forEach((lk, idx) => {
+        const ref = byId.get(lk.refund_statement_id);
+        if (!ref) return;
+        matchedRefundIds.add(ref.id);
+        const branch = idx === invLinks.length - 1 ? '└─' : '├─';
+        const isExc = String(lk.match_method || '').includes('exception');
+        const refChildBadge = ` <span class="badge ${isExc ? 'b-resub' : 'b-ctx'}" title="${esc(lk.match_method || '')} for invoice #${inv.id}">↳ +${Number(lk.allocated_amount).toFixed(2)}</span>`;
+        htmlRows.push(_renderLedgerRow(ref, { rowClass: 'ledger-child', branch, linkBadge: refChildBadge }));
+      });
+    }
+    for (const s of stmts) {
+      if (refundsByInvoice.has(s.id) || matchedRefundIds.has(s.id)) continue;
+      const badge = s.amount > 0 ? ' <span class="badge b-ignored">unlinked refund</span>' : '';
+      htmlRows.push(_renderLedgerRow(s, { linkBadge: badge }));
+    }
+    tbody.innerHTML = htmlRows.join('');
+    return;
+  }
+
+  // Default ('refunds'): Refund first, linked invoice statements directly underneath with combined Total badge
   const matchedRefunds = stmts.filter(s => s.amount > 0 && childrenByRefund.has(s.id));
   for (const ref of matchedRefunds) {
     const refLinks = childrenByRefund.get(ref.id) || [];
@@ -1108,15 +1532,13 @@ async function loadStatements() {
     refLinks.forEach((lk, idx) => {
       const inv = byId.get(lk.invoice_statement_id);
       if (!inv) return;
-      const isLast = idx === refLinks.length - 1;
-      const branch = isLast ? '└─' : '├─';
-      const isExc = String(lk.match_method || '').includes('exception');
-      const invBadge = ` <span class="badge ${isExc ? 'b-resub' : 'b-ctx'}" title="${esc(lk.match_method || '')} vs refund #${ref.id}">↳ +${Number(lk.allocated_amount).toFixed(2)}</span>`;
+      const branch = idx === refLinks.length - 1 ? '└─' : '├─';
+      const invBadge = _buildCombinedRecoveryBadge(inv, refundsByInvoice.get(inv.id) || [lk], lk.allocated_amount);
       htmlRows.push(_renderLedgerRow(inv, { rowClass: 'ledger-child', branch, linkBadge: invBadge }));
     });
   }
 
-  // 2. Remaining unmatched refunds & statements in date-descending order
+  // Remaining unmatched refunds & statements in date-descending order
   const matchedRefundIds = new Set(matchedRefunds.map(r => r.id));
   for (const s of stmts) {
     if (matchedRefundIds.has(s.id) || linkedInvoiceIds.has(s.id)) continue;
@@ -1455,6 +1877,248 @@ async function resolveBatchItem(itemId, decision) {
 """
 
 
+def _default_note_due_date() -> str:
+    return (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d")
+
+
+def _ensure_ledger_notes_table(conn: sqlite3.Connection) -> None:
+    """Idempotently create ledger_notes table and indexes."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ledger_notes (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            statement_id    INTEGER REFERENCES statements(id) ON DELETE SET NULL,
+            doc_id          INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+            topic           TEXT NOT NULL,
+            note_type       TEXT NOT NULL DEFAULT 'todo',
+            status          TEXT NOT NULL DEFAULT 'new'
+                            CHECK(status IN ('new', 'in work', 'done', 'deleted')),
+            body            TEXT NOT NULL DEFAULT '',
+            due_date        TEXT,
+            mail_address    TEXT NOT NULL DEFAULT 'dieter.tholen@web.de',
+            mail_sent_at    TEXT,
+            json_path       TEXT NOT NULL DEFAULT '',
+            created_at      TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at      TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_ledger_notes_status ON ledger_notes(status);
+        CREATE INDEX IF NOT EXISTS idx_ledger_notes_stmt ON ledger_notes(statement_id);
+        CREATE INDEX IF NOT EXISTS idx_ledger_notes_due ON ledger_notes(due_date);
+        """
+    )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(ledger_notes)").fetchall()}
+    if "mail_sent_at" not in cols:
+        conn.execute("ALTER TABLE ledger_notes ADD COLUMN mail_sent_at TEXT")
+
+
+def _load_smtp_config() -> tuple[dict | None, str | None]:
+    """Load local SMTP credentials from ~/.config/pdf-workflow/smtp.json."""
+    if not SMTP_CONFIG_PATH.exists():
+        return (None, f"Missing SMTP config file: {SMTP_CONFIG_PATH}")
+    try:
+        cfg = json.loads(SMTP_CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return (None, f"Invalid JSON in {SMTP_CONFIG_PATH}: {exc}")
+    pwd = str(cfg.get("password") or "").strip()
+    if not pwd or pwd == "CHANGE_ME":
+        return (None, f"Set your SMTP password in {SMTP_CONFIG_PATH}")
+    if not str(cfg.get("host") or "").strip() or not str(cfg.get("username") or "").strip():
+        return (None, f"host and username are required in {SMTP_CONFIG_PATH}")
+    return (cfg, None)
+
+
+def _build_note_email_message(note: dict, from_addr: str, to_addr: str) -> EmailMessage:
+    """Construct a plain-text EmailMessage summarizing the ledger note."""
+    msg = EmailMessage()
+    due_part = f" (Due {note['due_date']})" if note.get("due_date") else ""
+    msg["Subject"] = f"[Ledger Note #{note['id']}] [{note['status']}] {note['topic']}{due_part}"
+    msg["From"] = from_addr
+    msg["To"] = to_addr
+
+    lines = [
+        f"Note ID:      #{note['id']}",
+        f"Topic:        {note['topic']}",
+        f"Type:         {note.get('note_type') or 'todo'}",
+        f"Status:       {note['status']}",
+        f"Due Date:     {note.get('due_date') or '—'}",
+        f"Mail To:      {to_addr}",
+    ]
+    if note.get("statement_id"):
+        lines.append(
+            f"Statement:    #{note['statement_id']} | {note.get('statement_date') or ''} | "
+            f"{note.get('statement_counterparty') or ''} ({note.get('statement_amount')} {note.get('statement_currency') or 'EUR'})"
+        )
+    if note.get("doc_id"):
+        lines.append(f"Document:     #{note['doc_id']} ({note.get('doc_file_name') or ''})")
+    lines.extend(
+        [
+            f"Created:      {note.get('created_at') or ''}",
+            f"Updated:      {note.get('updated_at') or ''}",
+            "",
+            "--- Note ---",
+            (note.get("body") or "(empty)"),
+        ]
+    )
+    msg.set_content("\n".join(lines), charset="utf-8")
+    return msg
+
+
+def _send_ledger_note_email(conn: sqlite3.Connection, note_id: int) -> dict:
+    """Send a ledger note via configured SMTP and record mail_sent_at."""
+    cfg, err = _load_smtp_config()
+    if cfg is None:
+        raise RuntimeError(err or "SMTP is not configured")
+
+    notes = _fetch_ledger_notes(conn, status_filter="all")
+    note = next((n for n in notes if n["id"] == note_id), None)
+    if not note:
+        raise ValueError(f"Note #{note_id} not found")
+
+    to_addr = str(note.get("mail_address") or cfg.get("default_to") or DEFAULT_NOTE_MAIL).strip()
+    from_addr = str(cfg.get("from_address") or cfg.get("username")).strip()
+    msg = _build_note_email_message(note, from_addr=from_addr, to_addr=to_addr)
+
+    host = str(cfg["host"]).strip()
+    port = int(cfg.get("port") or 587)
+    username = str(cfg["username"]).strip()
+    password = str(cfg["password"])
+    use_ssl = bool(cfg.get("use_ssl", False))
+    use_starttls = bool(cfg.get("use_starttls", True))
+
+    if use_ssl:
+        with smtplib.SMTP_SSL(host, port, timeout=20) as smtp:
+            smtp.login(username, password)
+            smtp.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as smtp:
+            smtp.ehlo()
+            if use_starttls:
+                smtp.starttls()
+                smtp.ehlo()
+            smtp.login(username, password)
+            smtp.send_message(msg)
+
+    sent_iso = datetime.now().isoformat(timespec="seconds")
+    conn.execute(
+        "UPDATE ledger_notes SET mail_sent_at = ?, updated_at = ? WHERE id = ?",
+        (sent_iso, sent_iso, note_id),
+    )
+    updated_row = dict(conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone())
+    _write_note_json_file(updated_row)
+    conn.commit()
+    return {"sent": True, "to": to_addr, "sent_at": sent_iso}
+
+
+def _write_note_json_file(row: dict) -> Path:
+    """Persist note metadata + body as a readable JSON file under NOTES_DIR."""
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    note_id = int(row["id"])
+    json_file = NOTES_DIR / f"note_{note_id:04d}.json"
+    payload = {
+        "id": note_id,
+        "topic": row["topic"],
+        "type": row["note_type"],
+        "status": row["status"],
+        "body": row["body"],
+        "due_date": row.get("due_date") or None,
+        "mail_address": row.get("mail_address") or DEFAULT_NOTE_MAIL,
+        "mail_remark": row.get("mail_address") or DEFAULT_NOTE_MAIL,
+        "mail_sent_at": row.get("mail_sent_at") or None,
+        "statement_id": row.get("statement_id"),
+        "doc_id": row.get("doc_id"),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "json_path": str(json_file),
+    }
+    json_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return json_file
+
+
+def _fetch_ledger_notes(
+    conn: sqlite3.Connection,
+    status_filter: str = "active",
+    statement_id: int | None = None,
+) -> list[dict]:
+    """Return ledger notes joined with linked statement and document context."""
+    where: list[str] = []
+    params: list = []
+    if status_filter == "active":
+        where.append("n.status IN ('new', 'in work')")
+    elif status_filter == "non_deleted":
+        where.append("n.status != 'deleted'")
+    elif status_filter in VALID_NOTE_STATUSES:
+        where.append("n.status = ?")
+        params.append(status_filter)
+    if statement_id is not None:
+        where.append("n.statement_id = ?")
+        params.append(statement_id)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    rows = conn.execute(
+        f"""
+        SELECT n.*,
+               s.statement_date AS statement_date,
+               s.counterparty AS statement_counterparty,
+               s.amount AS statement_amount,
+               s.currency AS statement_currency,
+               d.file_name AS doc_file_name
+        FROM ledger_notes n
+        LEFT JOIN statements s ON s.id = n.statement_id
+        LEFT JOIN documents d ON d.id = COALESCE(n.doc_id, s.doc_id)
+        {where_sql}
+        ORDER BY
+            CASE n.status WHEN 'in work' THEN 0 WHEN 'new' THEN 1 WHEN 'done' THEN 2 ELSE 3 END,
+            COALESCE(NULLIF(n.due_date, ''), '9999-99-99') ASC,
+            n.id DESC
+        """,
+        params,
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _normalize_note_payload(payload: dict, existing: dict | None = None) -> dict:
+    """Validate and normalize note input fields with defaults."""
+    topic = str(payload.get("topic") if "topic" in payload else (existing["topic"] if existing else "")).strip()
+    if not topic:
+        raise ValueError("Note topic is required")
+    note_type = str(
+        payload.get("type", payload.get("note_type"))
+        if ("type" in payload or "note_type" in payload)
+        else (existing["note_type"] if existing else "todo")
+    ).strip() or "todo"
+    status = str(payload.get("status") if "status" in payload else (existing["status"] if existing else "new")).strip()
+    if status not in VALID_NOTE_STATUSES:
+        raise ValueError(f"Invalid note status: {status} (expected one of {VALID_NOTE_STATUSES})")
+    body = str(payload.get("body") if "body" in payload else (existing["body"] if existing else ""))
+    if "due_date" in payload:
+        due_date = str(payload.get("due_date") or "").strip() or None
+    elif existing:
+        due_date = existing.get("due_date")
+    else:
+        due_date = _default_note_due_date()
+    if "mail_address" in payload:
+        mail_addr = str(payload.get("mail_address") or "").strip() or DEFAULT_NOTE_MAIL
+    elif existing:
+        mail_addr = existing.get("mail_address") or DEFAULT_NOTE_MAIL
+    else:
+        mail_addr = DEFAULT_NOTE_MAIL
+
+    stmt_id = payload["statement_id"] if "statement_id" in payload else (existing["statement_id"] if existing else None)
+    stmt_id = int(stmt_id) if stmt_id not in (None, "", 0, "0") else None
+    doc_id = payload["doc_id"] if "doc_id" in payload else (existing["doc_id"] if existing else None)
+    doc_id = int(doc_id) if doc_id not in (None, "", 0, "0") else None
+
+    return {
+        "topic": topic,
+        "note_type": note_type,
+        "status": status,
+        "body": body,
+        "due_date": due_date,
+        "mail_address": mail_addr,
+        "statement_id": stmt_id,
+        "doc_id": doc_id,
+    }
+
+
 class ReviewHandler(BaseHTTPRequestHandler):
     """HTTP handler serving the Document Review SPA and JSON/PDF/QR endpoints."""
 
@@ -1757,7 +2421,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
                         dict(r)
                         for r in conn.execute(
                             """
-                            SELECT s.*, c.name AS context_name, d.file_name, d.review_status
+                            SELECT s.*, c.name AS context_name, d.file_name, d.review_status,
+                                   (SELECT COUNT(*) FROM ledger_notes n
+                                    WHERE n.statement_id = s.id AND n.status != 'deleted') AS note_count,
+                                   (SELECT COUNT(*) FROM ledger_notes n
+                                    WHERE n.statement_id = s.id AND n.status IN ('new', 'in work')) AS active_note_count
                             FROM statements s
                             LEFT JOIN contexts c ON c.id = s.context_id
                             LEFT JOIN documents d ON d.id = s.doc_id
@@ -1776,6 +2444,46 @@ class ReviewHandler(BaseHTTPRequestHandler):
                         ).fetchall()
                     ]
                 self._send_json({"statements": rows, "links": links})
+                return
+
+            if path == "/api/notes":
+                status_filter = (qs.get("status") or ["active"])[0].strip()
+                stmt_raw = (qs.get("statement_id") or [""])[0].strip()
+                stmt_id = int(stmt_raw) if stmt_raw else None
+                with self._conn() as conn:
+                    _ensure_ledger_notes_table(conn)
+                    notes = _fetch_ledger_notes(conn, status_filter=status_filter, statement_id=stmt_id)
+                smtp_cfg, smtp_err = _load_smtp_config()
+                self._send_json(
+                    {
+                        "notes": notes,
+                        "default_due_date": _default_note_due_date(),
+                        "default_mail": DEFAULT_NOTE_MAIL,
+                        "valid_statuses": list(VALID_NOTE_STATUSES),
+                        "smtp_configured": smtp_cfg is not None,
+                        "smtp_reason": smtp_err,
+                        "smtp_config_path": str(SMTP_CONFIG_PATH),
+                    }
+                )
+                return
+
+            if path.startswith("/api/note/") and path.endswith("/json"):
+                note_id = int(path.split("/")[3])
+                with self._conn() as conn:
+                    row = conn.execute("SELECT json_path FROM ledger_notes WHERE id = ?", (note_id,)).fetchone()
+                if not row or not row["json_path"]:
+                    self.send_error(HTTPStatus.NOT_FOUND, "Note JSON not found")
+                    return
+                jpath = Path(row["json_path"])
+                if not jpath.exists():
+                    self.send_error(HTTPStatus.NOT_FOUND, "Note JSON file missing on disk")
+                    return
+                data = jpath.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
@@ -1897,6 +2605,135 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     )
                     conn.commit()
                 self._send_json({"created": name})
+                return
+
+            if path == "/api/notes":
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                norm = _normalize_note_payload(payload)
+                with self._conn() as conn:
+                    _ensure_ledger_notes_table(conn)
+                    if norm["statement_id"] and not norm["doc_id"]:
+                        srow = conn.execute("SELECT doc_id FROM statements WHERE id = ?", (norm["statement_id"],)).fetchone()
+                        if srow:
+                            norm["doc_id"] = srow["doc_id"]
+                    cur = conn.execute(
+                        """
+                        INSERT INTO ledger_notes (
+                            statement_id, doc_id, topic, note_type, status, body,
+                            due_date, mail_address, json_path, created_at, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+                        """,
+                        (
+                            norm["statement_id"],
+                            norm["doc_id"],
+                            norm["topic"],
+                            norm["note_type"],
+                            norm["status"],
+                            norm["body"],
+                            norm["due_date"],
+                            norm["mail_address"],
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    note_id = cur.lastrowid
+                    row = dict(conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone())
+                    jfile = _write_note_json_file(row)
+                    conn.execute("UPDATE ledger_notes SET json_path = ? WHERE id = ?", (str(jfile), note_id))
+                    conn.commit()
+                    mail_res = None
+                    if bool(payload.get("send_mail")) and norm["status"] != "deleted":
+                        try:
+                            mail_res = _send_ledger_note_email(conn, note_id)
+                        except Exception as exc:
+                            mail_res = {"sent": False, "error": str(exc)}
+                    notes = _fetch_ledger_notes(conn, status_filter="all")
+                    created = next(n for n in notes if n["id"] == note_id)
+                self._send_json({"note": created, "mail": mail_res})
+                return
+
+            if path.startswith("/api/note/") and path.endswith("/send_mail"):
+                note_id = int(path.split("/")[3])
+                with self._conn() as conn:
+                    _ensure_ledger_notes_table(conn)
+                    mail_res = _send_ledger_note_email(conn, note_id)
+                    notes = _fetch_ledger_notes(conn, status_filter="all")
+                    updated_note = next(n for n in notes if n["id"] == note_id)
+                self._send_json({"note": updated_note, "mail": mail_res})
+                return
+
+            if path.startswith("/api/note/") and path.endswith("/delete"):
+                note_id = int(path.split("/")[3])
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                with self._conn() as conn:
+                    _ensure_ledger_notes_table(conn)
+                    row = conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone()
+                    if not row:
+                        self._send_json({"error": f"Note #{note_id} not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    conn.execute(
+                        "UPDATE ledger_notes SET status = 'deleted', updated_at = ? WHERE id = ?",
+                        (now_iso, note_id),
+                    )
+                    updated_row = dict(conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone())
+                    jfile = _write_note_json_file(updated_row)
+                    if updated_row.get("json_path") != str(jfile):
+                        conn.execute("UPDATE ledger_notes SET json_path = ? WHERE id = ?", (str(jfile), note_id))
+                    conn.commit()
+                    notes = _fetch_ledger_notes(conn, status_filter="all")
+                    deleted_note = next(n for n in notes if n["id"] == note_id)
+                self._send_json({"note": deleted_note})
+                return
+
+            if path.startswith("/api/note/") and len(path.split("/")) == 4:
+                note_id = int(path.split("/")[3])
+                now_iso = datetime.now().isoformat(timespec="seconds")
+                with self._conn() as conn:
+                    _ensure_ledger_notes_table(conn)
+                    ex = conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone()
+                    if not ex:
+                        self._send_json({"error": f"Note #{note_id} not found"}, status=HTTPStatus.NOT_FOUND)
+                        return
+                    norm = _normalize_note_payload(payload, existing=dict(ex))
+                    if norm["statement_id"] and not norm["doc_id"]:
+                        srow = conn.execute("SELECT doc_id FROM statements WHERE id = ?", (norm["statement_id"],)).fetchone()
+                        if srow:
+                            norm["doc_id"] = srow["doc_id"]
+                    conn.execute(
+                        """
+                        UPDATE ledger_notes
+                        SET statement_id = ?, doc_id = ?, topic = ?, note_type = ?, status = ?,
+                            body = ?, due_date = ?, mail_address = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            norm["statement_id"],
+                            norm["doc_id"],
+                            norm["topic"],
+                            norm["note_type"],
+                            norm["status"],
+                            norm["body"],
+                            norm["due_date"],
+                            norm["mail_address"],
+                            now_iso,
+                            note_id,
+                        ),
+                    )
+                    updated_row = dict(conn.execute("SELECT * FROM ledger_notes WHERE id = ?", (note_id,)).fetchone())
+                    jfile = _write_note_json_file(updated_row)
+                    if updated_row.get("json_path") != str(jfile):
+                        conn.execute("UPDATE ledger_notes SET json_path = ? WHERE id = ?", (str(jfile), note_id))
+                    conn.commit()
+                    mail_res = None
+                    if bool(payload.get("send_mail")) and norm["status"] != "deleted":
+                        try:
+                            mail_res = _send_ledger_note_email(conn, note_id)
+                        except Exception as exc:
+                            mail_res = {"sent": False, "error": str(exc)}
+                    notes = _fetch_ledger_notes(conn, status_filter="all")
+                    updated_note = next(n for n in notes if n["id"] == note_id)
+                self._send_json({"note": updated_note, "mail": mail_res})
                 return
 
             if path.startswith("/api/statement/") and path.endswith("/status"):
@@ -2021,6 +2858,10 @@ def main() -> int:
     args = parser.parse_args()
 
     ReviewHandler.db_path = args.db
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(args.db) as init_conn:
+        _ensure_ledger_notes_table(init_conn)
+        init_conn.commit()
     server = ThreadingHTTPServer((args.host, args.port), ReviewHandler)
     print(f"Serving Document Review UI on http://{args.host}:{args.port} (DB={args.db})", flush=True)
     try:

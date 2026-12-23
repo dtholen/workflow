@@ -1,0 +1,24 @@
+{
+  "workflow_id": "wf_beihilfe_info",
+  "name": "Beihilfe Information Letter (Archive Only)",
+  "description": "Archives explanatory Beihilfe letter under Medical_Health/refunds without creating a ledger statement.",
+  "priority": 35,
+  "trigger": {
+    "doc_type": "Beihilfe_Information",
+    "context_in": [
+      "Medical_Health"
+    ]
+  },
+  "execution_mode": "on_verify",
+  "steps": [
+    {
+      "step": 1,
+      "action": "move_or_copy_file",
+      "params": {
+        "mode": "copy",
+        "target_dir": "/home/dtholen/archive/{year}/Medical_Health/refunds",
+        "filename_template": "{doc_date}_info_{sender}_{ref}.pdf"
+      }
+    }
+  ]
+}

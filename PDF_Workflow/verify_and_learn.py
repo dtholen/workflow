@@ -402,37 +402,46 @@ def execute_workflows_for_doc(
                     )
                     if debeka_res.get("is_debeka"):
                         details["debeka_match"] = debeka_res
-                    elif created_statement_id is None and not dry_run:
-                        status = "skipped"
-                        details["reason"] = "No credit statement created to link"
                     else:
-                        lookback = int(params.get("lookback_days", 180))
-                        refund_amt = abs(float(doc.get("total_amount") or 0))
-                        candidates = conn.execute(
-                            """
-                            SELECT s.id, s.amount, s.counterparty, s.statement_date
-                            FROM statements s
-                            JOIN contexts c ON c.id = s.context_id
-                            WHERE c.name = ? AND s.amount < 0 AND s.booking_status IN ('already_paid', 'booked', 'to_be_paid')
-                              AND ABS(ABS(s.amount) - ?) < 1.0
-                            ORDER BY s.statement_date DESC
-                            LIMIT 5
-                            """,
-                            (params.get("match_context", "Medical_Health"), refund_amt),
-                        ).fetchall()
-                        details["matched_candidates"] = [dict(r) for r in candidates]
-                        details["lookback_days"] = lookback
-                        if not dry_run and candidates and created_statement_id is not None:
-                            for cand in candidates[:1]:
-                                conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO statement_links (
-                                        refund_statement_id, invoice_statement_id, allocated_amount, match_method
+                        lbv_res = batch_workflow.match_and_book_lbv_refund(
+                            conn,
+                            doc_id=doc_id,
+                            refund_statement_id=created_statement_id,
+                            dry_run=dry_run,
+                        )
+                        if lbv_res.get("is_lbv"):
+                            details["lbv_match"] = lbv_res
+                        elif created_statement_id is None and not dry_run:
+                            status = "skipped"
+                            details["reason"] = "No credit statement created to link"
+                        else:
+                            lookback = int(params.get("lookback_days", 180))
+                            refund_amt = abs(float(doc.get("total_amount") or 0))
+                            candidates = conn.execute(
+                                """
+                                SELECT s.id, s.amount, s.counterparty, s.statement_date
+                                FROM statements s
+                                JOIN contexts c ON c.id = s.context_id
+                                WHERE c.name = ? AND s.amount < 0 AND s.booking_status IN ('already_paid', 'booked', 'to_be_paid')
+                                  AND ABS(ABS(s.amount) - ?) < 1.0
+                                ORDER BY s.statement_date DESC
+                                LIMIT 5
+                                """,
+                                (params.get("match_context", "Medical_Health"), refund_amt),
+                            ).fetchall()
+                            details["matched_candidates"] = [dict(r) for r in candidates]
+                            details["lookback_days"] = lookback
+                            if not dry_run and candidates and created_statement_id is not None:
+                                for cand in candidates[:1]:
+                                    conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO statement_links (
+                                            refund_statement_id, invoice_statement_id, allocated_amount, match_method
+                                        )
+                                        VALUES (?, ?, ?, 'auto_exact_amount')
+                                        """,
+                                        (created_statement_id, cand[0], min(refund_amt, abs(float(cand[1])))),
                                     )
-                                    VALUES (?, ?, ?, 'auto_exact_amount')
-                                    """,
-                                    (created_statement_id, cand[0], min(refund_amt, abs(float(cand[1])))),
-                                )
 
             except Exception as exc:
                 status = "error"
@@ -626,7 +635,8 @@ def process_all_pending_refunds(
         deb_match = None
         for wf in res.get("workflows", []):
             if wf.get("action") == "link_refund_candidate":
-                deb_match = (wf.get("details") or {}).get("debeka_match")
+                d = wf.get("details") or {}
+                deb_match = d.get("debeka_match") or d.get("lbv_match")
         if deb_match:
             total_bi_matched += int(deb_match.get("matched_batch_items") or 0)
             total_stmt_matched += int(deb_match.get("matched_statements") or 0)

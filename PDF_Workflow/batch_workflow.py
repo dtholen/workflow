@@ -1377,6 +1377,45 @@ def _evaluate_debeka_line_verification(
     return ("exception", "", next_cap_fulfilled)
 
 
+def _infer_scan_iso(fname: str | None, ref_year: str) -> str | None:
+    m = re.match(r"^(\d{2})[-_](\d{2})(?:[-_A-Za-z#])", (fname or "").strip())
+    if not m:
+        return None
+    mm, dd = int(m.group(1)), int(m.group(2))
+    if 1 <= mm <= 12 and 1 <= dd <= 31:
+        return f"{ref_year}-{mm:02d}-{dd:02d}"
+    return None
+
+
+def _refund_cand_sort_key(cand: dict, person: str, service_date: str | None, refund_date: str) -> tuple | None:
+    doc_d = cand.get("inv_doc_date") or ""
+    scan_d = _infer_scan_iso(cand.get("inv_file_name"), refund_date[:4])
+    effective_d = scan_d or doc_d
+    if doc_d and doc_d > refund_date:
+        if not scan_d or scan_d > refund_date:
+            return None
+    if scan_d and scan_d > refund_date and (not doc_d or doc_d > refund_date):
+        return None
+
+    treat_d = service_date or ""
+    person_rank = 0 if cand.get("recipient_person") == person else 1
+    if doc_d and doc_d == treat_d:
+        treat_rank = 0
+    elif doc_d and treat_d and doc_d[5:] == treat_d[5:]:
+        treat_rank = 1
+    else:
+        treat_rank = 2
+
+    try:
+        ref_dt = datetime.strptime(refund_date, "%Y-%m-%d")
+        eff_dt = datetime.strptime(effective_d, "%Y-%m-%d") if effective_d else ref_dt
+        days_before = (ref_dt - eff_dt).days
+        dist_rank = days_before if days_before >= 0 else 9999 + abs(days_before)
+    except Exception:
+        dist_rank = 5000
+    return (person_rank, treat_rank, dist_rank, int(cand["id"]))
+
+
 def match_and_book_debeka_refund(
     conn: sqlite3.Connection,
     doc_id: int,
@@ -1428,44 +1467,6 @@ def match_and_book_debeka_refund(
         ).fetchall()
     ]
     remaining_existing = list(existing_reimbs)
-
-    def _infer_scan_iso(fname: str | None, ref_year: str) -> str | None:
-        m = re.match(r"^(\d{2})[-_](\d{2})(?:[-_A-Za-z#])", (fname or "").strip())
-        if not m:
-            return None
-        mm, dd = int(m.group(1)), int(m.group(2))
-        if 1 <= mm <= 12 and 1 <= dd <= 31:
-            return f"{ref_year}-{mm:02d}-{dd:02d}"
-        return None
-
-    def _cand_sort_key(cand: dict, item: dict) -> tuple | None:
-        doc_d = cand.get("inv_doc_date") or ""
-        scan_d = _infer_scan_iso(cand.get("inv_file_name"), refund_date[:4])
-        # Exclude bills clearly from a later month than the Debeka refund statement
-        effective_d = scan_d or doc_d
-        if doc_d and doc_d > refund_date:
-            if not scan_d or scan_d > refund_date:
-                return None
-        if scan_d and scan_d > refund_date and (not doc_d or doc_d > refund_date):
-            return None
-
-        treat_d = item.get("behandlungsdatum") or ""
-        person_rank = 0 if cand.get("recipient_person") == item["person"] else 1
-        if doc_d and doc_d == treat_d:
-            treat_rank = 0
-        elif doc_d and treat_d and doc_d[5:] == treat_d[5:]:
-            treat_rank = 1
-        else:
-            treat_rank = 2
-
-        try:
-            ref_dt = datetime.strptime(refund_date, "%Y-%m-%d")
-            eff_dt = datetime.strptime(effective_d, "%Y-%m-%d") if effective_d else ref_dt
-            days_before = (ref_dt - eff_dt).days
-            dist_rank = days_before if days_before >= 0 else 9999 + abs(days_before)
-        except Exception:
-            dist_rank = 5000
-        return (person_rank, treat_rank, dist_rank, int(cand["id"]))
 
     used_bi_ids: set[int] = {int(r["batch_item_id"]) for r in existing_reimbs}
     used_stmt_ids: set[int] = set()
@@ -1530,7 +1531,7 @@ def match_and_book_debeka_refund(
             if c["id"] in used_bi_ids:
                 continue
             cd = dict(c)
-            sk = _cand_sort_key(cd, item)
+            sk = _refund_cand_sort_key(cd, person, item.get("behandlungsdatum"), refund_date)
             if sk is not None:
                 scored_cands.append((sk, cd))
         scored_cands.sort(key=lambda x: x[0])
@@ -1567,7 +1568,7 @@ def match_and_book_debeka_refund(
                 sd = dict(sc)
                 if not sd.get("inv_doc_date"):
                     sd["inv_doc_date"] = sd.get("statement_date")
-                sk = _cand_sort_key(sd, item)
+                sk = _refund_cand_sort_key(sd, person, item.get("behandlungsdatum"), refund_date)
                 if sk is not None:
                     scored_stmts.append((sk, sc))
             scored_stmts.sort(key=lambda x: x[0])
@@ -1678,5 +1679,416 @@ def match_and_book_debeka_refund(
     }
     if not dry_run:
         _log_batch_event(conn, doc_id, "debeka_refund_booked", summary)
+        conn.commit()
+    return summary
+
+
+def _select_lbv_lines_for_amount(lines: list[dict], target_amount: float | None) -> list[dict]:
+    """Select the exact table-ordered prefix/subset of LBV lines summing to target_amount."""
+    if not lines or target_amount is None or target_amount <= 0:
+        return lines
+    total_all = round(sum(float(it["anteil_beihilfe"]) for it in lines), 2)
+    if abs(total_all - target_amount) <= 0.02:
+        return lines
+    # Check exact prefix first (typical cumulative Bescheid carry-forward ordering)
+    acc = 0.0
+    for idx, it in enumerate(lines):
+        acc = round(acc + float(it["anteil_beihilfe"]), 2)
+        if abs(acc - target_amount) <= 0.02:
+            return lines[: idx + 1]
+    # Check exact suffix
+    acc = 0.0
+    for idx in range(len(lines) - 1, -1, -1):
+        acc = round(acc + float(lines[idx]["anteil_beihilfe"]), 2)
+        if abs(acc - target_amount) <= 0.02:
+            return lines[idx:]
+    # General deterministic DFS subset in table order
+    target_cents = round(target_amount * 100)
+    cents = [round(float(it["anteil_beihilfe"]) * 100) for it in lines]
+
+    def _dfs(i: int, rem: int) -> list[int] | None:
+        if abs(rem) <= 2:
+            return []
+        if i >= len(cents) or rem < -2:
+            return None
+        with_i = _dfs(i + 1, rem - cents[i])
+        if with_i is not None:
+            return [i] + with_i
+        return _dfs(i + 1, rem)
+
+    chosen = _dfs(0, target_cents)
+    return [lines[i] for i in chosen] if chosen is not None else lines
+
+
+def match_and_book_lbv_refund(
+    conn: sqlite3.Connection,
+    doc_id: int,
+    refund_statement_id: int | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """
+    Parse LBV NRW Beihilfebescheid / Berechnung PDF and match each active line (skipping
+    rejected 0.01/0.02 placeholder lines) against open/submitted batch_items and Medical_Health
+    expense statements, booking source='lbv' reimbursements (70%) and statement_links.
+    Handles cumulative Berechnung carry-overs and earlier summary Bescheide without line tables.
+    """
+    import ingest_docs
+
+    conn.row_factory = sqlite3.Row
+    doc = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if not doc:
+        raise ValueError(f"Document {doc_id} not found")
+
+    pdf_path = Path(doc["file_path"]) if doc["file_path"] else None
+    lbv = ingest_docs.parse_lbv_beihilfebescheid(pdf_path, doc["raw_text"], file_name=doc["file_name"])
+    if not lbv or not lbv.get("is_lbv"):
+        return {"is_lbv": False, "line_items": []}
+    if lbv.get("is_info_letter"):
+        return {"is_lbv": True, "is_info_letter": True, "line_items": []}
+
+    refund_date = lbv.get("doc_date") or doc["doc_date"] or datetime.now().strftime("%Y-%m-%d")
+    payout_amt = lbv.get("total_amount")
+    if payout_amt is None and doc["total_amount"] is not None:
+        payout_amt = float(doc["total_amount"])
+
+    raw_lines = lbv.get("line_items") or []
+    ignored_placeholders = [it for it in raw_lines if it.get("ignored_placeholder")]
+    active_lines = [it for it in raw_lines if not it.get("ignored_placeholder") and float(it.get("anteil_beihilfe") or 0.0) > 0]
+
+    # If summary Bescheid lacks its own Berechnung table (e.g. #172 = 190.24), pull itemized lines
+    # from any companion cumulative Berechnung PDF whose letzter_ueberweisungsbetrag matches payout_amt
+    if not active_lines and payout_amt:
+        comp_rows = conn.execute(
+            """
+            SELECT id, file_name, file_path, raw_text, doc_date
+            FROM documents
+            WHERE id != ?
+              AND doc_type = 'insurance_refund'
+              AND (sender_name LIKE '%LBV%' OR sender_name LIKE '%Besoldung%' OR file_name LIKE '%Beihilfe%')
+              AND COALESCE(doc_date, '9999-99-99') >= ?
+            ORDER BY COALESCE(doc_date, '9999-99-99') ASC, id ASC
+            """,
+            (doc_id, refund_date),
+        ).fetchall()
+        for cr in comp_rows:
+            comp = ingest_docs.parse_lbv_beihilfebescheid(
+                Path(cr["file_path"]) if cr["file_path"] else None,
+                cr["raw_text"],
+                file_name=cr["file_name"],
+            )
+            if not comp or not comp.get("line_items"):
+                continue
+            prev_pay = comp.get("letzter_ueberweisungsbetrag")
+            if prev_pay is not None and abs(float(prev_pay) - float(payout_amt)) <= 0.02:
+                comp_active = [
+                    it for it in comp["line_items"]
+                    if not it.get("ignored_placeholder") and float(it.get("anteil_beihilfe") or 0.0) > 0
+                ]
+                active_lines = _select_lbv_lines_for_amount(comp_active, float(payout_amt))
+                break
+
+    # First identify lines from cumulative Berechnung already settled by an earlier LBV Bescheid
+    if active_lines and payout_amt and round(sum(float(it["anteil_beihilfe"]) for it in active_lines), 2) > float(payout_amt) + 0.05:
+        prior_lbv_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT r.id AS reimb_id, r.batch_item_id, r.doc_id, r.notification_doc_id,
+                       r.reimbursed_amount, d.total_amount, d.doc_date AS inv_doc_date
+                FROM reimbursements r
+                JOIN batch_items bi ON bi.id = r.batch_item_id
+                JOIN documents d ON d.id = bi.doc_id
+                WHERE r.source = 'lbv' AND r.notification_doc_id != ?
+                ORDER BY r.id ASC
+                """,
+                (doc_id,),
+            ).fetchall()
+        ]
+        used_prior_reimb_ids: set[int] = set()
+        remaining_for_this_doc: list[dict] = []
+        settled_preview: list[dict] = []
+        for it in active_lines:
+            rech = float(it["rechnungsbetrag"])
+            ant = float(it["anteil_beihilfe"])
+            s_date = it.get("rechnungsdatum")
+            cand_prior = [
+                pr for pr in prior_lbv_rows
+                if pr["reimb_id"] not in used_prior_reimb_ids
+                and pr["total_amount"] is not None
+                and abs(float(pr["total_amount"]) - rech) < 0.02
+                and abs(float(pr["reimbursed_amount"]) - ant) < 0.02
+            ]
+            # Prefer exact month-day match when disambiguating identical amounts
+            cand_prior.sort(
+                key=lambda pr: (
+                    0 if (s_date and pr.get("inv_doc_date") and pr["inv_doc_date"][5:] == s_date[5:]) else 1,
+                    pr["reimb_id"],
+                )
+            )
+            if cand_prior:
+                pr = cand_prior[0]
+                used_prior_reimb_ids.add(pr["reimb_id"])
+                settled_preview.append(
+                    {
+                        **it,
+                        "matched_batch_item_id": None,
+                        "matched_doc_id": pr["doc_id"],
+                        "reimbursement_id": None,
+                        "verification_status": "already_settled_earlier",
+                        "already_settled_by_doc": pr["notification_doc_id"],
+                    }
+                )
+            else:
+                remaining_for_this_doc.append(it)
+        if remaining_for_this_doc:
+            active_lines = _select_lbv_lines_for_amount(remaining_for_this_doc, float(payout_amt))
+            pre_settled_results = settled_preview
+        else:
+            pre_settled_results = []
+    else:
+        pre_settled_results = []
+
+    existing_reimbs = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, batch_item_id, doc_id, expected_amount, reimbursed_amount, verification_status FROM reimbursements WHERE notification_doc_id = ? AND source = 'lbv'",
+            (doc_id,),
+        ).fetchall()
+    ]
+    remaining_existing = list(existing_reimbs)
+
+    used_bi_ids: set[int] = {int(r["batch_item_id"]) for r in existing_reimbs}
+    used_stmt_ids: set[int] = set()
+    line_results: list[dict] = list(pre_settled_results)
+    matched_bi_count = 0
+    matched_stmt_count = 0
+    exception_count = 0
+    skipped_already_settled = len(pre_settled_results)
+    unmatched_count = 0
+
+    for item in active_lines:
+        person = item.get("person") or "Andrea"
+        rech = float(item["rechnungsbetrag"])
+        beihilfe = float(item["anteil_beihilfe"])
+        lart = item.get("leistungsart") or ""
+        s_date = item.get("rechnungsdatum")
+
+        prior_match = None
+        for idx_ex, ex in enumerate(remaining_existing):
+            if abs(float(ex["reimbursed_amount"]) - beihilfe) < 0.02:
+                prior_match = remaining_existing.pop(idx_ex)
+                break
+        if prior_match is not None:
+            matched_bi_count += 1
+            if prior_match["verification_status"] == "exception":
+                exception_count += 1
+            line_results.append(
+                {
+                    **item,
+                    "matched_batch_item_id": prior_match["batch_item_id"],
+                    "matched_doc_id": prior_match["doc_id"],
+                    "reimbursement_id": prior_match["id"],
+                    "verification_status": prior_match["verification_status"],
+                    "diff": round(float(prior_match["reimbursed_amount"]) - float(prior_match["expected_amount"]), 2),
+                    "already_booked": True,
+                }
+            )
+            continue
+
+        cands = conn.execute(
+            """
+            SELECT bi.*, d.doc_date AS inv_doc_date, d.file_name AS inv_file_name, d.sender_name AS inv_sender
+            FROM batch_items bi
+            JOIN documents d ON d.id = bi.doc_id
+            WHERE d.total_amount IS NOT NULL
+              AND ABS(d.total_amount - ?) < 0.02
+              AND bi.item_status IN ('open', 'submitted')
+              AND NOT EXISTS (
+                  SELECT 1 FROM reimbursements r
+                  WHERE r.batch_item_id = bi.id AND r.source = 'lbv'
+              )
+            """,
+            (rech,),
+        ).fetchall()
+
+        scored_cands = []
+        for c in cands:
+            if c["id"] in used_bi_ids:
+                continue
+            cd = dict(c)
+            sk = _refund_cand_sort_key(cd, person, s_date, refund_date)
+            if sk is not None:
+                scored_cands.append((sk, cd))
+        scored_cands.sort(key=lambda x: x[0])
+        matched_bi = scored_cands[0][1] if scored_cands else None
+
+        # Check whether this cumulative Berechnung line was already settled by an earlier LBV Bescheid
+        if not matched_bi:
+            already_lbv = conn.execute(
+                """
+                SELECT bi.doc_id, r.notification_doc_id
+                FROM reimbursements r
+                JOIN batch_items bi ON bi.id = r.batch_item_id
+                JOIN documents d ON d.id = bi.doc_id
+                WHERE r.source = 'lbv'
+                  AND r.notification_doc_id != ?
+                  AND ABS(d.total_amount - ?) < 0.02
+                  AND ABS(r.reimbursed_amount - ?) < 0.02
+                LIMIT 1
+                """,
+                (doc_id, rech, beihilfe),
+            ).fetchone()
+            if already_lbv:
+                skipped_already_settled += 1
+                line_results.append(
+                    {
+                        **item,
+                        "matched_batch_item_id": None,
+                        "matched_doc_id": already_lbv["doc_id"],
+                        "reimbursement_id": None,
+                        "verification_status": "already_settled_earlier",
+                        "already_settled_by_doc": already_lbv["notification_doc_id"],
+                    }
+                )
+                continue
+
+        if matched_bi:
+            used_bi_ids.add(matched_bi["id"])
+
+        stmt_row = None
+        if matched_bi:
+            stmt_row = conn.execute(
+                "SELECT id, doc_id, amount, counterparty, statement_date FROM statements WHERE doc_id = ? AND amount < 0 ORDER BY id LIMIT 1",
+                (matched_bi["doc_id"],),
+            ).fetchone()
+        if not stmt_row:
+            stmt_cands = conn.execute(
+                """
+                SELECT s.id, s.doc_id, s.amount, s.counterparty, s.statement_date,
+                       d.doc_date AS inv_doc_date, d.file_name AS inv_file_name, d.recipient_person
+                FROM statements s
+                JOIN contexts c ON c.id = s.context_id
+                LEFT JOIN documents d ON d.id = s.doc_id
+                WHERE c.name = 'Medical_Health'
+                  AND s.amount < 0
+                  AND ABS(ABS(s.amount) - ?) < 0.02
+                  AND NOT EXISTS (
+                      SELECT 1 FROM statement_links sl
+                      WHERE sl.invoice_statement_id = s.id AND sl.match_method LIKE 'lbv%'
+                  )
+                """,
+                (rech,),
+            ).fetchall()
+            scored_stmts = []
+            for sc in stmt_cands:
+                if sc["id"] in used_stmt_ids:
+                    continue
+                sd = dict(sc)
+                if not sd.get("inv_doc_date"):
+                    sd["inv_doc_date"] = sd.get("statement_date")
+                sk = _refund_cand_sort_key(sd, person, s_date, refund_date)
+                if sk is not None:
+                    scored_stmts.append((sk, sc))
+            scored_stmts.sort(key=lambda x: x[0])
+            stmt_row = scored_stmts[0][1] if scored_stmts else None
+        if stmt_row:
+            used_stmt_ids.add(stmt_row["id"])
+
+        vstatus = None
+        diff = None
+        reimb_id = None
+        if matched_bi:
+            matched_bi_count += 1
+            exp_lbv = float(matched_bi["expected_lbv_amount"] or 0.0)
+            diff = round(beihilfe - exp_lbv, 2)
+            vstatus = "verified_ok" if abs(diff) <= 0.02 else "exception"
+            if vstatus == "exception":
+                exception_count += 1
+            note = (
+                f"LBV {lart or 'Beihilfe'} | Rech {rech:.2f} -> Paid {beihilfe:.2f} "
+                f"(Exp {exp_lbv:.2f}, Diff {diff:+.2f})"
+            )
+            if not dry_run:
+                existing_r = conn.execute(
+                    """
+                    SELECT id FROM reimbursements
+                    WHERE batch_item_id = ? AND source = 'lbv' AND notification_doc_id = ?
+                    """,
+                    (matched_bi["id"], doc_id),
+                ).fetchone()
+                if not existing_r:
+                    rres = record_reimbursement(
+                        conn,
+                        batch_item_id=matched_bi["id"],
+                        source="lbv",
+                        reimbursed_amount=beihilfe,
+                        notification_doc_id=doc_id,
+                        received_date=refund_date,
+                        verification_status=vstatus,
+                        notes=note,
+                    )
+                    reimb_id = rres["reimbursement_id"]
+                    if vstatus == "exception":
+                        _log_batch_event(
+                            conn,
+                            matched_bi["doc_id"],
+                            "lbv_match_exception",
+                            {
+                                "notification_doc_id": doc_id,
+                                "batch_id": matched_bi["batch_id"],
+                                "batch_item_id": matched_bi["id"],
+                                "expected_lbv": exp_lbv,
+                                "reimbursed": beihilfe,
+                                "diff": diff,
+                                "note": note,
+                            },
+                        )
+
+        if stmt_row:
+            matched_stmt_count += 1
+            if not dry_run and refund_statement_id is not None:
+                link_method = "lbv_line_exception" if vstatus == "exception" else "lbv_line_exact"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO statement_links (
+                        refund_statement_id, invoice_statement_id, allocated_amount, match_method
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (refund_statement_id, stmt_row["id"], beihilfe, link_method),
+                )
+
+        if not matched_bi and not stmt_row:
+            unmatched_count += 1
+
+        line_results.append(
+            {
+                **item,
+                "matched_batch_item_id": matched_bi["id"] if matched_bi else None,
+                "matched_batch_id": matched_bi["batch_id"] if matched_bi else None,
+                "matched_doc_id": matched_bi["doc_id"] if matched_bi else (stmt_row["doc_id"] if stmt_row and "doc_id" in stmt_row.keys() else None),
+                "matched_statement_id": stmt_row["id"] if stmt_row else None,
+                "reimbursement_id": reimb_id,
+                "verification_status": vstatus,
+                "diff": diff,
+            }
+        )
+
+    summary = {
+        "is_lbv": True,
+        "doc_id": doc_id,
+        "refund_date": refund_date,
+        "payout_amount": payout_amt,
+        "line_count": len(line_results),
+        "ignored_placeholders": len(ignored_placeholders),
+        "skipped_already_settled": skipped_already_settled,
+        "matched_batch_items": matched_bi_count,
+        "matched_statements": matched_stmt_count,
+        "exceptions": exception_count,
+        "unmatched_older_bills": unmatched_count,
+        "line_items": line_results,
+    }
+    if not dry_run:
+        _log_batch_event(conn, doc_id, "lbv_refund_booked", summary)
         conn.commit()
     return summary
