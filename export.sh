@@ -1,0 +1,1 @@
+sqlite3 -header -csv  ~/db/all_media.db < ./output/export/$1.sql > export_doc_workflow.csv
