@@ -1,0 +1,41 @@
+{
+  "workflow_id": "wf_health_refund",
+  "name": "Health Insurance Refund + Invoice Linking",
+  "description": "Archives refund notice, creates positive booked statement, and links matching medical invoices.",
+  "priority": 30,
+  "trigger": {
+    "doc_type": "insurance_refund",
+    "context_in": [
+      "Medical_Health"
+    ]
+  },
+  "execution_mode": "on_verify",
+  "steps": [
+    {
+      "step": 1,
+      "action": "move_or_copy_file",
+      "params": {
+        "mode": "copy",
+        "target_dir": "/home/dtholen/archive/{year}/Medical_Health/refunds",
+        "filename_template": "{doc_date}_refund_{sender}_{ref}.pdf"
+      }
+    },
+    {
+      "step": 2,
+      "action": "create_statement",
+      "params": {
+        "direction": "credit",
+        "sign": 1,
+        "booking_status": "booked"
+      }
+    },
+    {
+      "step": 3,
+      "action": "link_refund_candidate",
+      "params": {
+        "match_context": "Medical_Health",
+        "lookback_days": 180
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "workflow_id": "wf_invoice_unpaid",
+  "name": "Unpaid Invoice -> Statement + EPC Banking QR",
+  "description": "Archives unpaid invoice, creates negative to_be_paid statement, and generates SEPA EPC QR code for KBC/Sparkasse.",
+  "priority": 10,
+  "trigger": {
+    "doc_type": "invoice",
+    "payment_status": "unpaid",
+    "context_in": [
+      "*"
+    ]
+  },
+  "execution_mode": "on_verify",
+  "steps": [
+    {
+      "step": 1,
+      "action": "move_or_copy_file",
+      "params": {
+        "mode": "copy",
+        "target_dir": "/home/dtholen/archive/{year}/{context}/invoices",
+        "filename_template": "{doc_date}_{sender}_{ref}.pdf"
+      }
+    },
+    {
+      "step": 2,
+      "action": "create_statement",
+      "params": {
+        "direction": "debit",
+        "sign": -1,
+        "booking_status": "to_be_paid"
+      }
+    },
+    {
+      "step": 3,
+      "action": "generate_epc_qr",
+      "params": {
+        "output_dir": "/mnt/VideoCut/projects/media/work/PDF_Workflow/qr_codes"
+      }
+    }
+  ]
+}

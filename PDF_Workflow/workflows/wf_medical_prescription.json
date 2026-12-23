@@ -1,0 +1,34 @@
+{
+  "workflow_id": "wf_medical_prescription",
+  "name": "Medical Prescription (Already Paid)",
+  "description": "Archives prescription and creates negative already_paid reimbursable statement.",
+  "priority": 20,
+  "trigger": {
+    "doc_type": "prescription",
+    "context_in": [
+      "Medical_Health"
+    ]
+  },
+  "execution_mode": "on_verify",
+  "steps": [
+    {
+      "step": 1,
+      "action": "move_or_copy_file",
+      "params": {
+        "mode": "copy",
+        "target_dir": "/home/dtholen/archive/{year}/Medical_Health/prescriptions",
+        "filename_template": "{doc_date}_prescription_{sender}_{ref}.pdf"
+      }
+    },
+    {
+      "step": 2,
+      "action": "create_statement",
+      "params": {
+        "direction": "debit",
+        "sign": -1,
+        "booking_status": "already_paid",
+        "reimbursable": 1
+      }
+    }
+  ]
+}
